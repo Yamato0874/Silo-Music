@@ -1,6 +1,7 @@
 //! Состояние приложения и логика плеера (то же, что App.tsx): очередь, перемешивание, повтор, «Эхо»,
 //! сессия, настройки, оценки, тосты, диалоги, горячие клавиши, маршрутизация воспроизведения.
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -186,6 +187,7 @@ pub struct SiloApp {
     /// «Средний» апскейл (нейросеть Apollo): установка, очередь, статус
     pub enh: crate::enhance::Enhancer,
     prefetch_at: f64,
+    youtube_prefetch_cancel: Option<Arc<AtomicBool>>,
     trim_at: f64,
     preload_gen: u64,
     preloaded_enh: bool,
@@ -223,7 +225,7 @@ impl SiloApp {
         let cache = crate::cache::Cache::new(&local.join("cache"));
         let enh = crate::enhance::Enhancer::new(local.join("ai"), rt.clone(), ctx.clone());
         let mut app = SiloApp {
-            cache, enh, prefetch_at: 0.0, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_alt: HashMap::new(),
+            cache, enh, prefetch_at: 0.0, youtube_prefetch_cancel: None, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_alt: HashMap::new(),
             imgs: Images::new(rt.clone()),
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
@@ -261,12 +263,16 @@ impl SiloApp {
 
     /// Запустить фоновую задачу; результат применяется к приложению в UI-потоке.
     pub fn spawn<T: Send + 'static>(&self, fut: impl std::future::Future<Output = T> + Send + 'static, done: impl FnOnce(&mut SiloApp, T) + Send + 'static) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let post = self.deferred_ui();
         self.rt.spawn(async move {
-            let r = fut.await;
-            let _ = tx.send(Box::new(move |a: &mut SiloApp| done(a, r)));
-            ctx.request_repaint();
+            let result = fut.await;
+            post(Box::new(move |app| done(app, result)));
         });
+    }
+
+    pub fn deferred_ui(&self) -> impl FnOnce(Job) + Send + 'static {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        move |job| { if tx.send(job).is_ok() { ctx.request_repaint(); } }
     }
     pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) { self.toast_act(text, kind, None); }
     pub fn toast_act(&mut self, text: impl Into<String>, kind: ToastKind, action: Option<(String, Job)>) {
@@ -595,13 +601,17 @@ impl SiloApp {
             static PREFETCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let Ok(slot) = PREFETCH.try_acquire() else { return };
             if !cache.begin(&key, now) { return; }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.youtube_prefetch_cancel = Some(cancel.clone());
             let vid = t.id.trim_start_matches("youtube:").to_string();
             self.rt.spawn_blocking(move || {
                 let _slot = slot;
                 let started = std::time::Instant::now();
                 let (tmp, dst) = (cache.tmp_for(&key, "m4a"), cache.path_for(&key, "m4a"));
-                let r = crate::ytdlp::audio_file(&exe, &vid, &tmp).and_then(|_| std::fs::rename(&tmp, &dst).map_err(|e| e.to_string()));
-                cache.finish(&key, r.is_ok().then_some(dst), now + started.elapsed().as_secs_f64());
+                let result = crate::ytdlp::audio_file_with_cancel(&exe, &vid, &tmp, Some(&cancel))
+                    .and_then(|_| std::fs::rename(&tmp, &dst).map_err(|e| e.to_string()));
+                if result.is_err() && cancel.load(Relaxed) { cache.cancel(&key); }
+                else { cache.finish(&key, result.is_ok().then_some(dst), now + started.elapsed().as_secs_f64()); }
                 ctx.request_repaint();
             });
         } else if t.audio.starts_with("http") {
@@ -621,12 +631,14 @@ impl SiloApp {
     fn prefetch_tick(&mut self, now: f64) {
         if now - self.prefetch_at < 1.0 { return; }
         self.prefetch_at = now;
-        if self.pos < 0 || self.queue.is_empty() || !self.ps.playing || self.ps.pos < 1.0 { return; }
+        if self.pos < 0 || self.queue.is_empty() || !self.ps.playing || !self.ps.started || self.ps.pos < 1.0 { return; }
         let p = self.pos as usize;
         let ahead: Vec<Track> = (1..=3).filter_map(|k| self.order.get(p + k).and_then(|i| self.queue.get(*i)).cloned()).collect();
         let mut keep: HashSet<String> = ahead.iter().map(|t| crate::cache::key(&t.id)).collect();
         if let Some(c) = self.cur() { keep.insert(crate::cache::key(&c.id)); }
-        for t in &ahead { self.ensure_cached(t, now); }
+        for (index, t) in ahead.iter().enumerate() {
+            if t.source != "youtube" || index == 0 { self.ensure_cached(t, now); }
+        }
         if self.prefs.upscale == 2 && self.enh.ready() && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed) {
             let jobs: Vec<crate::enhance::EJob> = ahead.iter().filter_map(|t| {
                 let k = crate::cache::key(&t.id);
@@ -657,6 +669,7 @@ impl SiloApp {
         // события движка
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
+                Event::YtdlpStarted(t, elapsed) => diag(&format!("yt-dlp запуск #{t}: первый аудиокадр {} мс", elapsed.as_millis())),
                 Event::Ended(t) if t == self.token && self.route == Route::Engine => self.ended(),
                 Event::Advanced(t) if Some(t) == self.preloaded.as_ref().map(|x| x.0) => {
                     // gapless/кроссфейд: следующий трек уже звучит
@@ -722,8 +735,8 @@ impl SiloApp {
         let mut st = match self.route {
             Route::Engine => self.eng.state(),
             Route::Embed => match (&self.embed_pending, &self.embed) {
-                (Some((t, at)), _) => PState { playing: false, pos: *at, dur: t.duration as f64, token: self.token },
-                (None, Some(e)) => { let s = e.st.lock().unwrap(); PState { playing: s.playing, pos: s.pos, dur: s.dur, token: self.token } }
+                (Some((t, at)), _) => PState { pos: *at, dur: t.duration as f64, token: self.token, ..PState::default() },
+                (None, Some(e)) => { let s = e.st.lock().unwrap(); PState { playing: s.playing, started: s.ready, pos: s.pos, dur: s.dur, token: self.token } }
                 _ => PState::default(),
             },
             _ => PState::default(),
@@ -793,6 +806,7 @@ impl SiloApp {
     }
 
     fn start_current(&mut self) {
+        if let Some(cancel) = self.youtube_prefetch_cancel.take() { cancel.store(true, Relaxed); }
         let Some(tr) = self.cur().cloned() else {
             self.eng.stop(); self.close_embed(); self.route = Route::None; return;
         };
@@ -943,6 +957,7 @@ impl SiloApp {
             && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed);
         if !want { if self.video.is_some() { self.video = None; } return; }
         if self.video.is_some() { return; }
+        if !self.ps.started { return; }
         let (Some(exe), Some(c)) = (self.ytdlp_exe(), self.cur().cloned()) else { return };
         self.video = Some(crate::video::Video::open(exe, c.id.trim_start_matches("youtube:").to_string(), self.ctx.clone(), self.rt.clone(), self.ps.pos, self.eng.playing()));
     }

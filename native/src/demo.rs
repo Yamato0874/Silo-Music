@@ -68,6 +68,7 @@ pub fn bench(app: &mut SiloApp, ctx: &egui::Context) {
 pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
     let Ok(mode) = std::env::var("SILO_SELFTEST") else { return };
     if mode == "enhance" { selftest_enhance(app, ctx); return; }
+    if mode == "search-sections" { selftest_search_sections(app, ctx); return; }
     let test_failure = mode == "ytdlp-failure";
     let t = ctx.input(|i| i.time);
     let st = app.bench_step;
@@ -112,6 +113,41 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
         4 if t - app.selftest_at > 7.0 => { log(app, "after download"); app.seek(2.0); app.bench_step = 5; app.selftest_at = t; }
         5 if t - app.selftest_at > 2.0 => { log(app, "after seek back to 2s"); app.toggle(); app.bench_step = 6; app.selftest_at = t; }
         6 if t - app.selftest_at > 1.5 => { log(app, "paused"); std::process::exit(0); }
+        _ => {}
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
+    let t = ctx.input(|i| i.time);
+    match app.bench_step {
+        0 if t > 1.0 => {
+            // Сценарий пишет только во временную базу самопроверки.
+            assert!(std::env::var_os("SILO_DATA_DIR").is_some());
+            app.prefs.onboarded = true;
+            app.prefs.yt_mode = "ytdlp".into();
+            app.prefs.ytdlp_path = std::env::var("SILO_FAKE_YTDLP").unwrap_or_default();
+            let mut local = silo_core::model::Track::stub("local:fixture", vec![]);
+            local.name = "Example local search fixture".into();
+            local.source = "local".into();
+            crate::backend::db(&app.be).save_download(&local, "fixture.wav").unwrap();
+            app.tab = Tab::Search;
+            app.demo_query("search fixture");
+            app.bench_step = 1;
+            app.selftest_at = t;
+        }
+        1 if app.demo_search_sections() == (1, 0, true) => {
+            eprintln!("[search-sections] local result visible while online is pending");
+            app.bench_step = 2;
+        }
+        2 if app.demo_search_sections() == (1, 1, false) => {
+            eprintln!("[search-sections] online result arrived without replacing local result");
+            std::process::exit(0);
+        }
+        1 | 2 if t - app.selftest_at > 12.0 => {
+            eprintln!("[search-sections] not observed: {:?}", app.demo_search_sections());
+            std::process::exit(2);
+        }
         _ => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));

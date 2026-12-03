@@ -53,7 +53,9 @@ impl eframe::App for SiloApp {
             if self.mini { self.footer(ui, true); return; }
             egui::Panel::bottom("foot").exact_size(FOOT_H).frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.line))).show_inside(ui, |ui| self.footer(ui, false));
             let narrow = ui.available_width() < 900.0;
-            egui::Panel::left("nav").exact_size(if narrow { 64.0 } else { 224.0 }).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 14))).show_inside(ui, |ui| self.nav(ui, narrow));
+            egui::Panel::left("nav").exact_size(if narrow { 64.0 } else { 224.0 }).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 14))).show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("nav-scroll").auto_shrink([false, false]).show(ui, |ui| self.nav(ui, narrow));
+            });
             if (self.show_q || self.show_l) && !self.stage {
                 egui::Panel::right("side").exact_size(344.0).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::same(14))).show_inside(ui, |ui| {
                     if self.show_q { self.queue_panel(ui) } else { self.lyrics_panel(ui) }
@@ -189,13 +191,14 @@ impl SiloApp {
             if !narrow { ui.label(RichText::new("Silo").font(bold(19.0)).color(pal.fg)); ui.label(RichText::new(concat!("native ", env!("CARGO_PKG_VERSION"))).size(11.0).color(pal.mut_)); }
         });
         ui.add_space(14.0);
+        let row_height = if ui.available_height() >= 570.0 { 38.0 } else { 36.0 };
         for (group, items) in NAV.iter() {
             if !narrow { ui.label(RichText::new(self.t(group).to_uppercase()).size(11.0).color(pal.mut_)); }
             ui.add_space(2.0);
             for (tab, key, ic) in items.iter() {
                 let active = self.tab == *tab;
                 let label = if narrow { "" } else { self.t(key) };
-                let r = btn_sized(ui, &pal, V::Nav, Some(ic), label, active, 36.0, true);
+                let r = btn_sized(ui, &pal, V::Nav, Some(ic), label, active, row_height, true);
                 if *tab == Tab::Echo && self.wave { ui.painter().circle_filled(Pos2::new(r.rect.right() - 14.0, r.rect.center().y), 4.0, pal.acc); }
                 if r.clicked() { self.tab = *tab; }
                 if narrow { r.on_hover_text(self.t(key)); }
@@ -300,7 +303,9 @@ impl SiloApp {
         let presp = ui.interact(pr, ui.id().with("playbtn"), Sense::click());
         let hov = ui.ctx().animate_bool(presp.id, presp.hovered());
         ui.painter().circle_filled(pr.center(), 20.0 + hov * 1.5, pal.acc);
-        let busy = self.route == Route::Waiting || (self.route == Route::Embed && self.embed.as_ref().is_some_and(|e| !e.st.lock().unwrap().ready) && cur.is_some());
+        let busy = self.route == Route::Waiting
+            || (self.route == Route::Embed && self.embed.as_ref().is_some_and(|e| !e.st.lock().unwrap().ready) && cur.is_some())
+            || (!mini && self.route == Route::Engine && ps.playing && !ps.started);
         if busy { paint_spinner(ui, &pal, pr.shrink(8.0)); } else { paint_icon(ui.painter(), pr.shrink(10.0), if ps.playing { "pause" } else { "play" }, pal.on_acc, true); }
         if presp.on_hover_text(self.t(if ps.playing { "pause" } else { "play" })).clicked() { self.toggle(); }
         if cbtn(ui, cx + bw * 1.15, "next", 34.0, false, self.t("next")).clicked() { self.skip(1); }

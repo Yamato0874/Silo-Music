@@ -71,6 +71,7 @@ impl Cache {
         s.inflight.remove(key);
         match path { Some(p) => { s.files.insert(key.to_string(), p); s.retry_at.remove(key); } None => { s.retry_at.insert(key.to_string(), now + 60.0); } }
     }
+    pub fn cancel(&self, key: &str) { self.st.lock().unwrap().inflight.remove(key); }
     pub fn path_for(&self, key: &str, ext: &str) -> PathBuf { self.dir.join(format!("{key}.{ext}")) }
     pub fn tmp_for(&self, key: &str, ext: &str) -> PathBuf { self.dir.join(format!("{key}.dl.{ext}")) }
 
@@ -143,6 +144,8 @@ mod tests {
         let c = Cache::new(&d);
         assert!(c.begin("k", 0.0));
         assert!(!c.begin("k", 0.0));
+        c.cancel("k");
+        assert!(c.begin("k", 0.0));
         c.finish("k", None, 10.0);
         assert!(!c.begin("k", 20.0)); // кулдаун 60 с
         assert!(c.begin("k", 80.0));

@@ -169,8 +169,8 @@ pub fn stop_pot() { if let Some(mut c) = POT.lock().unwrap_or_else(|e| e.into_in
 fn base(exe: &str) -> Command {
     let mut c = cmd(exe);
     c.args(["--no-warnings", "--socket-timeout", "20", "--retries", "3"]);
-    if knows(exe, "--js-runtimes") {
-        if let Some(n) = node_path() { c.args(["--js-runtimes", &format!("node:{n}")]); }
+    if let Some(n) = node_path() {
+        if knows(exe, "--js-runtimes") { c.args(["--js-runtimes", &format!("node:{n}")]); }
     }
     c
 }
@@ -224,7 +224,12 @@ pub fn audio_pipe(exe: &str, vid: &str) -> Result<Child, String> {
 
 /// Скачать звуковую дорожку в файл (для заранее подготовленных треков).
 pub fn audio_file(exe: &str, vid: &str, out: &std::path::Path) -> Result<(), String> {
+    audio_file_with_cancel(exe, vid, out, None)
+}
+
+pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cancel: Option<&AtomicBool>) -> Result<(), String> {
     let url = format!("https://www.youtube.com/watch?v={vid}");
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Relaxed));
     // подготовка наперёд идёт по одной: всплески запросов чаще вызывают бот-проверку YouTube
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,17 +237,53 @@ pub fn audio_file(exe: &str, vid: &str, out: &std::path::Path) -> Result<(), Str
     let mut err = String::new();
     let mut ok = false;
     for attempt in 0..3 {
-        if attempt > 0 { std::thread::sleep(std::time::Duration::from_millis(1500 * attempt)); }
+        if cancelled() { break; }
+        if attempt > 0 {
+            let until = Instant::now() + Duration::from_millis(1500 * attempt);
+            while Instant::now() < until && !cancelled() { std::thread::sleep(Duration::from_millis(50)); }
+            if cancelled() { break; }
+        }
         let mut c = media(exe, attempt as usize);
-        let o = c.args(["-f", audio_format(), "--no-playlist", "--no-part", "--force-overwrites", "--quiet", "-o"]).arg(out).arg(&url)
-            .output().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
-        if o.status.success() { ok = true; break; }
-        err = last_line(&o.stderr);
+        c.args(["-f", audio_format(), "--no-playlist", "--no-part", "--force-overwrites", "--quiet", "-o"]).arg(out).arg(&url);
+        let (status, stderr) = if let Some(cancel) = cancel {
+            match prefetch_output(&mut c, cancel) {
+                Ok(Some(output)) => output,
+                Ok(None) => break,
+                Err(e) => { err = e; break; }
+            }
+        } else {
+            let output = c.output().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+            (output.status, output.stderr)
+        };
+        if status.success() { ok = true; break; }
+        err = last_line(&stderr);
         crate::app::diag(&format!("подготовка {vid}, попытка {}: {err}", attempt + 1));
     }
-    if !ok { let _ = std::fs::remove_file(out); return Err(err); }
+    if !ok || cancelled() {
+        let _ = std::fs::remove_file(out);
+        return Err(if cancelled() { "Подготовка отменена".into() } else { err });
+    }
     if std::fs::metadata(out).map(|m| m.len()).unwrap_or(0) < 10_000 { let _ = std::fs::remove_file(out); return Err("yt-dlp: файл пустой".into()); }
     Ok(())
+}
+
+fn prefetch_output(cmd: &mut Command, cancel: &AtomicBool) -> Result<Option<(std::process::ExitStatus, Vec<u8>)>, String> {
+    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+    let stderr = child.stderr.take().map(read_pipe);
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(Some(status)),
+            Ok(None) if cancel.load(Relaxed) => break Ok(None),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    if !matches!(outcome, Ok(Some(_))) {
+        kill_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    outcome.map(|status| status.map(|value| (value, stderr.and_then(|worker| worker.join().ok()).unwrap_or_default())))
 }
 
 /// Остановить yt-dlp вместе с дочерними процессами (Node/Deno).
@@ -348,6 +389,20 @@ pub fn song_search_url(q: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_prefetch_stops_child_promptly() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Relaxed);
+        });
+        let start = Instant::now();
+        let outcome = prefetch_output(cmd("ping.exe").args(["-n", "10", "127.0.0.1"]), &cancel);
+        signal.join().unwrap();
+        assert!(matches!(outcome, Ok(None)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
     #[test]
     fn parses_flat_search() {
         let j = serde_json::json!({"_type":"playlist","entries":[

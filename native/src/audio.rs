@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -37,6 +37,7 @@ pub enum Event {
     Advanced(u64),
     /// не удалось открыть или декодировать (token, текст)
     Error(u64, String),
+    YtdlpStarted(u64, Duration),
 }
 
 fn f32_load(a: &AtomicU32) -> f32 { f32::from_bits(a.load(Relaxed)) }
@@ -58,6 +59,8 @@ pub struct Deck {
     dur: AtomicU64,
     speed: AtomicU32,
     started: AtomicBool,
+    created_at: Instant,
+    trace_startup: AtomicBool,
     ended_sent: AtomicBool,
 }
 
@@ -75,6 +78,8 @@ impl Deck {
             dur: AtomicU64::new(dur_hint.to_bits()),
             speed: AtomicU32::new(speed.to_bits()),
             started: AtomicBool::new(false),
+            created_at: Instant::now(),
+            trace_startup: AtomicBool::new(false),
             ended_sent: AtomicBool::new(false),
         })
     }
@@ -149,6 +154,7 @@ pub struct Engine {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PState {
     pub playing: bool,
+    pub started: bool,
     pub pos: f64,
     pub dur: f64,
     pub token: u64,
@@ -263,7 +269,7 @@ impl Engine {
             Some(x) => {
                 let dur = f64_load(&x.dur);
                 let pos = x.pos(r);
-                PState { playing: self.sh.playing.load(Relaxed), pos: if dur > 0.0 { pos.min(dur) } else { pos }, dur, token: x.token }
+                PState { playing: self.sh.playing.load(Relaxed), started: x.started.load(Relaxed), pos: if dur > 0.0 { pos.min(dur) } else { pos }, dur, token: x.token }
             }
             None => PState::default(),
         }
@@ -365,7 +371,12 @@ impl Mixer {
         if let Some(c) = &cur {
             let got = Self::pull(c, &mut self.out[..n]);
             c.consumed.fetch_add((got / 2) as u64, Relaxed);
-            if got > 0 { c.started.store(true, Relaxed); }
+            if got > 0 && !c.started.load(Relaxed) {
+                c.started.store(true, Relaxed);
+                if c.trace_startup.load(Relaxed) {
+                    let _ = self.sh.events.send(Event::YtdlpStarted(c.token, c.created_at.elapsed()));
+                }
+            }
             // кроссфейд
             let cf = f32_load(&self.sh.crossfade) as f64;
             let dur = f64_load(&c.dur);
@@ -576,16 +587,19 @@ impl Biquad {
 
 // ---------- источник по HTTP: качаем последовательно в память, чтение ждёт докачки ----------
 
-struct HttpBuf { data: Vec<u8>, done: bool, err: Option<String>, len: Option<u64> }
+struct HttpBuf { data: Vec<u8>, done: bool, err: Option<String>, len: Option<u64>, first_byte: Option<Duration> }
 struct HttpSource { st: Arc<(Mutex<HttpBuf>, Condvar)>, pos: u64, cancel: Arc<AtomicBool> }
 
 impl HttpSource {
     /// Звук YouTube: yt-dlp пишет файл m4a (AAC) в stdout, мы читаем его как обычный поток.
-    fn open_ytdlp(vid: &str, exe: &str, cancel: Arc<AtomicBool>) -> Result<HttpSource, String> {
+    fn open_ytdlp(vid: &str, exe: &str, deck: &Deck) -> Result<HttpSource, String> {
+        let cancel = deck.cancel.clone();
+        let started = deck.created_at;
         let mut child = crate::ytdlp::audio_pipe(exe, vid)?;
+        let spawn_at = started.elapsed();
         let mut out = child.stdout.take().ok_or("yt-dlp: нет вывода")?;
         let stderr = child.stderr.take().map(crate::ytdlp::read_pipe);
-        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None }), Condvar::new()));
+        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None, first_byte: None }), Condvar::new()));
         let (st2, c2) = (st.clone(), cancel.clone());
         // трек сменили или закрыли: останавливаем yt-dlp вместе с Node, даже если он ждёт сеть и ничего не пишет
         let finished = Arc::new(AtomicBool::new(false));
@@ -606,7 +620,12 @@ impl HttpSource {
                 if c2.load(Relaxed) { break; }
                 match out.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => { let mut b = st2.0.lock().unwrap(); b.data.extend_from_slice(&chunk[..n]); st2.1.notify_all(); }
+                    Ok(n) => {
+                        let mut b = st2.0.lock().unwrap();
+                        if b.first_byte.is_none() { b.first_byte = Some(started.elapsed()); }
+                        b.data.extend_from_slice(&chunk[..n]);
+                        st2.1.notify_all();
+                    }
                     Err(e) => { st2.0.lock().unwrap().err = Some(e.to_string()); break; }
                 }
             }
@@ -635,11 +654,13 @@ impl HttpSource {
             b = cv.wait_timeout(b, remaining.min(Duration::from_millis(100))).unwrap().0;
         }
         if b.data.is_empty() { return Err(b.err.clone().unwrap_or_else(|| "yt-dlp: пустой ответ".into())); }
+        let first = b.first_byte.unwrap_or_default();
         drop(b);
+        crate::app::diag(&format!("yt-dlp запуск #{}: процесс {} мс, первый байт {} мс, буфер {} мс", deck.token, spawn_at.as_millis(), first.as_millis(), started.elapsed().as_millis()));
         Ok(HttpSource { st, pos: 0, cancel })
     }
     fn open(url: &str, rt: &tokio::runtime::Handle, cancel: Arc<AtomicBool>) -> Result<HttpSource, String> {
-        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None }), Condvar::new()));
+        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None, first_byte: None }), Condvar::new()));
         let (st2, url2, c2) = (st.clone(), url.to_string(), cancel.clone());
         rt.spawn(async move {
             let res = async {
@@ -754,7 +775,10 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
     let (ms, ext): (Box<dyn MediaSource>, Option<String>) = match &src {
         Src::File(p) => (Box::new(std::fs::File::open(p).map_err(|e| format!("файл не открылся: {e}"))?), ext_of(p)),
         Src::Url(u) => (Box::new(HttpSource::open(u, rt, cancel.clone())?), ext_of(u)),
-        Src::Ytdlp(v, exe) => (Box::new(HttpSource::open_ytdlp(v, exe, cancel.clone())?), Some("m4a".into())),
+        Src::Ytdlp(v, exe) => {
+            deck.trace_startup.store(true, Relaxed);
+            (Box::new(HttpSource::open_ytdlp(v, exe, deck)?), Some("m4a".into()))
+        }
     };
     let mss = MediaSourceStream::new(ms, Default::default());
     let mut hint = Hint::new();

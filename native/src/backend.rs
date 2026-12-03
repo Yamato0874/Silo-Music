@@ -421,6 +421,18 @@ pub async fn search_with_ytdlp(s: &App, exe: String, q: &str, cancel: std::sync:
         }
     }
 }
+
+pub async fn search_music_online(s: &App, exe: Option<String>, q: &str, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> R<Vec<Track>> {
+    if let Some(exe) = exe {
+        return search_with_ytdlp(s, exe, q, cancel).await;
+    }
+    let key = setting(s, "youtube_api_key").unwrap_or_default();
+    if !key.trim().is_empty() && ytdlp_mode().is_none() {
+        return yt_search(s, key.trim(), q, 20, 30 * 86400).await;
+    }
+    let path = crate::ytdlp::find("").ok_or("Для поиска музыки на YouTube нужен yt-dlp или ключ YouTube API.")?;
+    search_with_ytdlp(s, path.to_string_lossy().into_owned(), q, cancel).await
+}
 static FREE_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Трек Deezer → видео YouTube при нажатии play. Порядок: кэш в базе → YouTube Data API (1 поиск) → Piped/Invidious.
 /// Метаданные (название, исполнитель, обложка, длительность) остаются от Deezer. Не нашлось — играет 30-секундное превью.

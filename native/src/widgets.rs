@@ -80,6 +80,9 @@ pub fn btn_sized(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, a
         }
         if !enabled { fg = mix(fg, pal.bg, 0.55); bg = mix(bg, pal.bg, 0.4); }
         if bg != Color32::TRANSPARENT { p.rect(rect, rad, bg, stroke, egui::StrokeKind::Inside); }
+        if r.has_focus() && matches!(v, V::Primary | V::Nav) {
+            p.rect_stroke(rect.shrink(2.0), rad, Stroke::new(1.0, fg), egui::StrokeKind::Inside);
+        }
         let mut x = rect.left() + if text.is_empty() { (h - isz) / 2.0 } else { pad };
         if v == V::Nav { x = rect.left() + 12.0; }
         if let Some(ic) = icon {
