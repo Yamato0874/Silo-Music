@@ -1,10 +1,13 @@
 //! Режим «Библиотека yt-dlp»: поиск, звук и видео YouTube через yt-dlp (без ключа API и без квоты).
 //! yt-dlp.exe кладётся рядом с программой (установщик может его включать) или указывается в настройках.
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Папка, куда распаковывается встроенный yt-dlp (рядом с кэшем приложения).
 fn bin_dir() -> PathBuf {
@@ -53,7 +56,6 @@ pub fn start_download(rt: &tokio::runtime::Handle) {
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-static LAST_ERR: Mutex<String> = Mutex::new(String::new());
 /// Качество звука из настроек: low | normal | high. Наш декодер читает m4a (AAC), поэтому выбор идёт между m4a-потоками YouTube.
 static QUALITY: Mutex<String> = Mutex::new(String::new());
 pub fn set_quality(q: &str) { *QUALITY.lock().unwrap() = q.to_string(); }
@@ -65,11 +67,6 @@ fn audio_format() -> &'static str {
         "high" => "141/bestaudio[ext=m4a]/140/bestaudio[acodec^=mp4a]/18",
         _ => "bestaudio[ext=m4a]/140/bestaudio[acodec^=mp4a]/18",
     }
-}
-
-pub fn last_error() -> String {
-    let e = LAST_ERR.lock().unwrap().clone();
-    if e.is_empty() { "yt-dlp завершился с ошибкой".into() } else { e }
 }
 
 /// Где лежит yt-dlp: путь из настроек, рядом с программой, затем PATH.
@@ -119,10 +116,8 @@ fn node_path() -> Option<String> {
     p.or_else(|| ["C:\\Program Files\\nodejs\\node.exe"].iter().map(PathBuf::from).find(|p| p.is_file())).map(|p| p.to_string_lossy().to_string())
 }
 
-/// Клиенты YouTube по попыткам. Обычный веб-клиент первым попадает под «подтвердите, что вы не бот» и 429,
-/// а встроенный клиент (web_embedded) в том же состоянии отдаёт звук без cookies (проверено 14.11.2026 при 429: 5 из 5, tv и web_safari 0 из 5). Видео с запретом встраивания берёт вторая попытка обычным клиентом.
-/// Третья попытка — мобильный клиент с PO-токеном (плагин bgutil, нужен Node.js), если он установлен рядом с программой.
-const CLIENTS: [&str; 3] = ["youtube:player_client=web_embedded", "youtube:player_client=mweb", "youtube:player_client=default"];
+/// Штатный набор клиентов yt-dlp используется первым, остальные остаются запасными.
+const CLIENTS: [&str; 3] = ["youtube:player_client=default", "youtube:player_client=web_embedded", "youtube:player_client=mweb"];
 
 /// Папка генератора PO-токенов (bgutil-ytdlp-pot-provider/server), её кладёт установщик рядом с программой.
 fn pot_home() -> Option<PathBuf> {
@@ -134,7 +129,7 @@ fn pot_home() -> Option<PathBuf> {
 /// PO-токены выдаёт локальный сервер bgutil (127.0.0.1:4416), плагин yt-dlp находит его сам.
 fn media(exe: &str, attempt: usize) -> Command {
     let mut c = base(exe);
-    c.args(["--extractor-args", CLIENTS[attempt.min(2)]]);
+    c.args(["--socket-timeout", "8", "--retries", "1", "--extractor-retries", "0", "--extractor-args", CLIENTS[attempt.min(2)]]);
     c
 }
 
@@ -181,7 +176,7 @@ fn base(exe: &str) -> Command {
     c
 }
 
-fn last_line(b: &[u8]) -> String {
+pub fn last_line(b: &[u8]) -> String {
     let s = String::from_utf8_lossy(b);
     s.lines().filter(|l| l.contains("ERROR")).last().or_else(|| s.lines().last()).unwrap_or("yt-dlp").trim().to_string()
 }
@@ -225,17 +220,7 @@ pub fn audio_pipe(exe: &str, vid: &str) -> Result<Child, String> {
     c.args(["-f", audio_format(), "--no-playlist", "--no-part", "--quiet", "-o", "-", &url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
-    if let Some(mut err) = child.stderr.take() {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut s = Vec::new();
-            let _ = err.read_to_end(&mut s);
-            let line = last_line(&s);
-            if !s.is_empty() { *LAST_ERR.lock().unwrap() = line; }
-        });
-    }
-    Ok(child)
+    c.spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))
 }
 
 /// Скачать звуковую дорожку в файл (для заранее подготовленных треков).
@@ -285,10 +270,45 @@ pub fn json(exe: &str, args: &[String]) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&o.stdout).map_err(|e| format!("yt-dlp: непонятный ответ ({e})"))
 }
 
-/// Поиск на YouTube силами yt-dlp (ytsearch): без ключа API и без квоты 100 поисков в сутки.
-pub fn search(exe: &str, q: &str, n: u32) -> Result<Vec<silo_core::model::Track>, String> {
-    let v = json(exe, &["--flat-playlist".into(), "-J".into(), format!("ytsearch{n}:{q}")])?;
+/// Плоский поиск не извлекает медиа. При новом запросе останавливаем старый процесс.
+pub fn search(exe: &str, q: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<silo_core::model::Track>, String> {
+    if cancel.load(Relaxed) { return Err("Поиск отменён".into()); }
+    let mut child = cmd(exe)
+        .args(["--no-warnings", "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0", "--flat-playlist", "-J"])
+        .arg(format!("ytsearch{n}:{q}"))
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+    let stdout = read_pipe(child.stdout.take().unwrap());
+    let stderr = read_pipe(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if cancel.load(Relaxed) => break Err("Поиск отменён".to_string()),
+            Ok(None) if Instant::now() >= deadline => break Err("YouTube не ответил на поиск вовремя".to_string()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    if status.is_err() {
+        kill_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = status?;
+    let stderr = stderr.join().unwrap_or_default();
+    let stdout = stdout.join().unwrap_or_default();
+    if !status.success() { return Err(last_line(&stderr)); }
+    let v = serde_json::from_slice(&stdout).map_err(|e| format!("yt-dlp: непонятный ответ ({e})"))?;
     Ok(tracks_of(&v))
+}
+
+pub fn read_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
 }
 
 /// Треки из ответа yt-dlp (поиск или плейлист в режиме --flat-playlist).

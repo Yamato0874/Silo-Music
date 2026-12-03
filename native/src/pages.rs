@@ -9,6 +9,7 @@ use silo_core::model::{PlaylistRef, SearchParams, Track};
 
 use crate::app::{quality_format, Act, Ask, SiloApp, Tab, ToastKind, Tracks};
 use crate::backend as be;
+use crate::search_request::SearchRequest;
 use crate::shell::src_name;
 use crate::taste;
 use crate::theme::{bold, mix, paint_icon, THEMES};
@@ -30,15 +31,10 @@ pub struct Pages {
     lists: HashMap<String, ListState>,
     // поиск
     q: String,
-    q_changed_at: f64,
-    q_auto_done: String,
-    sug: Vec<Track>,
-    sug_for: String,
-    sug_sel: i32,
+    q_changed_at: Option<f64>,
+    search: SearchRequest,
     res: Option<Tracks>,
     warn: Vec<String>,
-    busy: bool,
-    seq: u64,
     tags: Vec<String>,
     lang: String,
     show_filters: bool,
@@ -519,71 +515,40 @@ impl SiloApp {
         page_head(ui, &pal, self.t("search"), "", |_| {});
         let before = self.pages.q.clone();
         let mut submit = false;
-        let field_rect;
         {
             let nf = self.pages.tags.len() + usize::from(!self.pages.lang.is_empty());
-            let row = ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
                 let w = (ui.available_width() - 250.0).max(200.0);
-                let r = field(ui, &pal, &mut self.pages.q, crate::i18n::tr("searchPlaceholder", en), Some(if self.pages.busy { "refresh" } else { "search" }), w, "search-input");
+                let r = field(ui, &pal, &mut self.pages.q, crate::i18n::tr("searchPlaceholder", en), Some(if self.pages.search.busy() { "refresh" } else { "search" }), w, "search-input");
                 if self.pages.focus_search { r.request_focus(); self.pages.focus_search = false; }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.pages.sug_sel < 0 { submit = true; }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { submit = true; }
                 let flt = if nf > 0 { format!("{} · {nf}", crate::i18n::tr("filters", en)) } else { crate::i18n::tr("filters", en).to_string() };
                 if btn(ui, &pal, V::Solid, Some("settings"), &flt, self.pages.show_filters || nf > 0).clicked() { self.pages.show_filters = !self.pages.show_filters; }
                 if btn_off(ui, &pal, V::Primary, None, crate::i18n::tr("find", en), !self.pages.q.trim().is_empty() || nf > 0).clicked() { submit = true; }
-                r
             });
-            field_rect = row.inner.rect;
         }
         let q = self.pages.q.trim().to_string();
-        if self.pages.q != before { self.pages.q_changed_at = now; self.pages.sug_sel = -1; }
-        // подсказки (Deezer) через 0,25 с и поиск при наборе через 0,7 с
+        if q != before.trim() {
+            self.pages.q_changed_at = Some(now);
+            self.pages.search.invalidate();
+            self.pages.res = None;
+            self.pages.warn.clear();
+        }
         let is_link = q.starts_with("http://") || q.starts_with("https://");
-        if q.chars().count() >= 2 && !is_link && now - self.pages.q_changed_at > 0.25 && self.pages.sug_for != q {
-            self.pages.sug_for = q.clone();
-            let b = self.be.clone();
-            let qq = q.clone();
-            self.spawn(async move { be::suggest_tracks(&b, qq).await }, { let q = q.clone(); move |a, r| { if a.pages.sug_for == q { a.pages.sug = r.unwrap_or_default(); } } });
+        if submit {
+            self.remember(&q);
+            self.search_go(None, false);
+        } else if let Some(changed_at) = self.pages.q_changed_at.filter(|_| q.chars().count() >= 2 && !is_link) {
+            let remaining = 0.55 - (now - changed_at);
+            if remaining <= 0.0 {
+                self.search_go(None, true);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
         }
-        if q.chars().count() < 2 { self.pages.sug.clear(); self.pages.sug_for.clear(); }
-        if q.chars().count() >= 2 && !is_link && now - self.pages.q_changed_at > 0.55 && self.pages.q_auto_done != q { self.pages.q_auto_done = q.clone(); self.search_go(None, true); }
-        if self.pages.q_changed_at > 0.0 && now - self.pages.q_changed_at < 1.2 { ui.ctx().request_repaint_after(std::time::Duration::from_millis(120)); }
-        // список подсказок под полем
-        let mut picked: Option<usize> = None;
-        if !self.pages.sug.is_empty() && ui.memory(|m| m.has_focus(egui::Id::new("search-input"))) {
-            let n = self.pages.sug.len().min(6) as i32;
-            ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowDown) { self.pages.sug_sel = (self.pages.sug_sel + 1) % n; }
-                if i.key_pressed(egui::Key::ArrowUp) { self.pages.sug_sel = if self.pages.sug_sel <= 0 { n - 1 } else { self.pages.sug_sel - 1 }; }
-                if i.key_pressed(egui::Key::Escape) { self.pages.sug.clear(); }
-            });
-            if self.pages.sug_sel >= 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)) { picked = Some(self.pages.sug_sel as usize); }
-            let sug = self.pages.sug.clone();
-            let sel = self.pages.sug_sel;
-            egui::Area::new(egui::Id::new("sug")).order(egui::Order::Foreground).fixed_pos(field_rect.left_bottom() + Vec2::new(0.0, 4.0)).show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).inner_margin(6).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
-                    ui.set_width(field_rect.width() - 12.0);
-                    for (k, t) in sug.iter().take(6).enumerate() {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(field_rect.width() - 12.0, 48.0), Sense::click());
-                        if resp.hovered() || k as i32 == sel { ui.painter().rect_filled(r, CornerRadius::same(8), pal.hover()); }
-                        paint_cover(ui, &pal, &self.imgs, &t.image, Rect::from_min_size(r.min + Vec2::new(6.0, 6.0), Vec2::splat(36.0)), 6);
-                        paint_trunc(ui, r.min + Vec2::new(52.0, 7.0), &t.name, bold(13.5), pal.fg, r.width() - 90.0, Align2::LEFT_TOP);
-                        let sub = if t.album.is_empty() { t.artist.clone() } else { format!("{} · {}", t.artist, t.album) };
-                        paint_trunc(ui, r.min + Vec2::new(52.0, 26.0), &sub, FontId::proportional(12.0), pal.mut_, r.width() - 90.0, Align2::LEFT_TOP);
-                        paint_icon(ui.painter(), Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::splat(14.0)), "play", pal.mut_, true);
-                        if resp.clicked() { picked = Some(k); }
-                    }
-                });
-            });
-        }
-        if let Some(k) = picked {
-            let sug = std::mem::take(&mut self.pages.sug);
-            if let Some(t) = sug.get(k) { self.remember(&format!("{} {}", t.artist, t.name)); }
-            self.pages.sug_sel = -1;
-            self.push(Act::Play(Arc::new(sug), k));
-        }
-        if submit { self.pages.sug.clear(); let q2 = self.pages.q.clone(); self.remember(&q2); self.search_go(None, false); }
         if self.pages.show_filters {
             card(ui, &pal, ui.available_width(), |ui| {
+                ui.label(if en { "Jamendo filters apply when the search field is empty." } else { "Фильтры Jamendo применяются при пустом поле поиска." });
                 ui.horizontal(|ui| {
                     let cur = LANGS.iter().find(|l| l.0 == self.pages.lang).map(|l| l.1.to_string()).unwrap_or_else(|| format!("{}: {}", crate::i18n::tr("language", en), crate::i18n::tr("anyLang", en)));
                     egui::ComboBox::from_id_salt("lang").selected_text(cur).show_ui(ui, |ui| {
@@ -603,14 +568,13 @@ impl SiloApp {
             });
         }
         for w in self.pages.warn.clone() { notice(ui, &pal, "alert", &w, |_| false); }
-        if self.pages.res.is_none() && !self.pages.busy {
+        if self.pages.res.is_none() && !self.pages.search.busy() {
             let recent = self.pages.recent.clone().unwrap_or_default();
             if !recent.is_empty() {
-                let _ = now;
                 let mut clear = false;
                 section_head(ui, &pal, self.t("recentQ"), |ui| { if btn_sm(ui, &pal, V::Ghost, None, crate::i18n::tr("clear", en), false).clicked() { clear = true; } });
                 if clear { self.save_recent(vec![]); }
-                ui.horizontal_wrapped(|ui| { for r in &recent { if btn_sm(ui, &pal, V::Chip, Some("clock"), r, false).clicked() { self.pages.q = r.clone(); self.pages.q_changed_at = now; } } });
+                ui.horizontal_wrapped(|ui| { for r in &recent { if btn_sm(ui, &pal, V::Chip, Some("clock"), r, false).clicked() { self.pages.q = r.clone(); self.search_go(None, false); } } });
             }
             if !self.prefs.tastes.is_empty() {
                 section_head(ui, &pal, self.t("forYou"), |_| {});
@@ -625,12 +589,14 @@ impl SiloApp {
             }
             if recent.is_empty() && self.prefs.tastes.is_empty() { empty(ui, &pal, "search", self.t("searchEmptyT"), self.t("searchEmpty"), |_| {}); }
         }
-        if self.pages.busy && self.pages.res.is_none() { skeleton_rows(ui, &pal, 8); }
+        if self.pages.search.busy() && self.pages.res.is_none() { skeleton_rows(ui, &pal, 8); }
         if let Some(r) = self.pages.res.clone() {
             if r.is_empty() { empty(ui, &pal, "search", self.t("noResults"), self.t("noResultsHint"), |_| {}); } else {
                 self.track_list(ui, "search", &r, false, true, None);
-                ui.add_space(14.0);
-                ui.label(RichText::new(self.t("searchYtHint")).color(pal.mut_).size(12.5));
+                if !q.is_empty() && !is_link {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(self.t("searchYtHint")).color(pal.mut_).size(12.5));
+                }
             }
         }
     }
@@ -648,14 +614,20 @@ impl SiloApp {
         self.pages.recent = Some(r);
     }
     fn search_go(&mut self, by_tags: Option<(Vec<String>, Option<String>)>, auto: bool) {
-        self.pages.seq += 1;
-        let my = self.pages.seq;
-        self.pages.busy = true;
         let q = self.pages.q.trim().to_string();
+        self.pages.q_changed_at = None;
+        let by_tags = by_tags.or_else(|| {
+            (q.is_empty() && (!self.pages.tags.is_empty() || !self.pages.lang.is_empty())).then(|| {
+                let lang = (!self.pages.lang.is_empty()).then(|| self.pages.lang.clone());
+                (self.pages.tags.clone(), lang)
+            })
+        });
+        let Some((my, cancel)) = self.pages.search.begin(by_tags.is_none().then_some(q.as_str()), auto) else { return };
+        self.pages.warn.clear();
         let b = self.be.clone();
         if by_tags.is_none() && (q.starts_with("https://") || q.starts_with("http://")) && ["soundcloud.com", "youtube.com", "youtu.be"].iter().any(|h| q.contains(h)) {
             self.spawn(async move { be::link_track(q).await }, move |a, r| {
-                if my == a.pages.seq { a.pages.busy = false; }
+                if !a.pages.search.finish(my) { return; }
                 match r { Ok(t) => { a.pages.res = Some(Arc::new(vec![t.clone()])); a.pages.warn.clear(); a.play(vec![t], 0, false); } Err(e) => a.err(e) }
             });
             return;
@@ -666,7 +638,6 @@ impl SiloApp {
             self.spawn(async move { be::search_all(&b, p).await.map(|r| (r.tracks, r.errors)) }, move |a, r| a.search_done(my, r));
             return;
         }
-        let _ = auto;
         // текстовый поиск — только YouTube: в режиме yt-dlp через сам yt-dlp (без квоты), иначе YouTube Data API, а без ключа — Piped/Invidious
         let exe = self.ytdlp_exe();
         let online = self.online;
@@ -675,18 +646,7 @@ impl SiloApp {
             let mut errs = vec![];
             if online && !q.is_empty() {
                 let yt: Result<Vec<Track>, String> = if let Some(exe) = exe {
-                    let q2 = q.clone();
-                    let r = tokio::task::spawn_blocking(move || crate::ytdlp::search(&exe, &q2, 20)).await.map_err(|e| e.to_string()).and_then(|x| x);
-                    match r {
-                        Ok(v) if !v.is_empty() => Ok(v),
-                        other => {
-                            // yt-dlp не сработал (YouTube поменялся, нет Node): берём бесплатные зеркала, они не тратят ни ключ, ни квоту
-                            match silo_core::ytmatch::free_search(&q, 0).await {
-                                Some((_, v)) => { errs.push(format!("yt-dlp: {}. Результаты из запасного источника. Попробуйте «Обновить yt-dlp» в Настройках.", other.err().unwrap_or_else(|| "ничего не нашёл".into()))); Ok(v.iter().map(|c| crate::ytdlp::yt_track(&c.vid, &c.title, &c.channel, c.duration)).collect()) }
-                                None => other,
-                            }
-                        }
-                    }
+                    be::search_with_ytdlp(&b, exe, &q, cancel).await
                 } else {
                     let key = be::setting(&b, "youtube_api_key").unwrap_or_default();
                     if !key.trim().is_empty() && be::ytdlp_mode().is_none() { be::yt_search(&b, key.trim(), &q, 20, 30 * 86400).await } else {
@@ -698,14 +658,19 @@ impl SiloApp {
                 };
                 match yt { Ok(v) => out.extend(v), Err(e) => errs.push(e) }
             }
+            be::drop_banned(&b, &mut out);
             Ok::<_, String>((out, errs))
         }, move |a, r| a.search_done(my, r));
     }
     fn search_done(&mut self, my: u64, r: Result<(Vec<Track>, Vec<String>), String>) {
-        if my != self.pages.seq { return; }
-        self.pages.busy = false;
+        if !self.pages.search.finish(my) { return; }
         match r {
-            Ok((mut v, e)) => { be::drop_banned(&self.be, &mut v); self.pages.res = Some(Arc::new(v)); for x in &e { crate::app::diag(x); } self.pages.warn = if self.prefs.show_errors { e } else { vec![] }; if let Some(l) = self.pages.lists.get_mut("search") { l.limit = 100; } }
+            Ok((v, e)) => {
+                for x in &e { crate::app::diag(x); }
+                self.pages.warn = if self.prefs.show_errors || v.is_empty() { e } else { vec![] };
+                self.pages.res = Some(Arc::new(v));
+                if let Some(l) = self.pages.lists.get_mut("search") { l.limit = 100; }
+            }
             Err(e) => self.err(e),
         }
     }
@@ -1330,8 +1295,8 @@ impl SiloApp {
             });
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(t(
-                "Постоянный режим: пока «Средний» включён, два следующих трека заранее скачиваются, улучшаются нейросетью и играют из кэша. Apollo восстанавливает музыку после сжатия (mp3, AAC, Opus): достраивает срезанный верх. Это не настоящий битрейт, а правдоподобная реконструкция: оцените на слух. Работает в режиме «Библиотека yt-dlp», для своих файлов и Jamendo. Не нужна — не скачивайте.",
-                "A permanent mode: while Medium is on, the next two tracks are downloaded ahead, enhanced by the neural network and played from the cache. Apollo restores music after compression (mp3, AAC, Opus) by rebuilding the cut-off highs. It is not a real bitrate but a plausible reconstruction: judge it by ear. Works in yt-dlp library mode, for your own files and Jamendo. Do not download it if you do not need it.")).color(pal.mut_).size(12.5)).wrap());
+                "Apollo обрабатывает доступные файлы следующих треков в фоне. Если обработанная версия готова к началу трека, Silo играет её из кэша. Модель оценивает потерянные при сжатии детали, результат можно сравнить на слух.",
+                "Apollo processes available files for upcoming tracks in the background. Silo uses the enhanced file if it is ready when the track starts. The model estimates details lost to compression, so you can compare the result by ear.")).color(pal.mut_).size(12.5)).wrap());
             ui.add_space(8.0);
             match &st {
                 Install::Missing | Install::Failed(_) => {
@@ -1562,7 +1527,7 @@ impl SiloApp {
                 ["Необязательно. Silo будет отправлять в ваш профиль ListenBrainz, что вы дослушали (скробблинг). Без токена ничего никуда не уходит.", "Optional. Silo will send what you finished listening to your ListenBrainz profile (scrobbling). Without a token nothing is sent."],
                 [&["Войдите на listenbrainz.org.", "Откройте Настройки и скопируйте User token."], &["Sign in at listenbrainz.org.", "Open Settings and copy the User token."]]),
             ("YouTube", "https://console.cloud.google.com/apis/library/youtube.googleapis.com", &[("youtube_api_key", "YouTube Data API key", true)],
-                ["Нужен, чтобы искать видео и плейлисты на YouTube. По умолчанию они играют внутри окна официальным плеером YouTube.", "Needed to search YouTube videos and playlists. By default they play inside the window in the official YouTube player."],
+                ["Необязательный ключ для поиска через YouTube Data API в режиме «Чистый YouTube».", "An optional key for searches through the YouTube Data API in Pure YouTube mode."],
                 [&["Откройте console.cloud.google.com и войдите в аккаунт Google.", "Создайте проект, затем на странице «YouTube Data API v3» нажмите «Включить».", "Откройте «Учётные данные» → «Создать учётные данные» → «Ключ API» и скопируйте ключ."], &["Open console.cloud.google.com and sign in with Google.", "Create a project, then on the “YouTube Data API v3” page click Enable.", "Go to Credentials → Create credentials → API key and copy the key."]]),
             ("SoundCloud", "https://soundcloud.com/you/apps", &[("soundcloud_client_id", "SoundCloud client_id", false), ("soundcloud_client_secret", "SoundCloud client_secret", true)],
                 ["Нужен для поиска треков и подборок SoundCloud. Играют во встроенном плеере SoundCloud, без скачивания и эквалайзера. Необязателен.", "Needed to search SoundCloud tracks and playlists. They play in the embedded SoundCloud player, without downloads or the equalizer. Optional."],
@@ -1754,7 +1719,7 @@ impl SiloApp {
                             if btn_sm(ui, &pal, V::Chip, None, "Русский", !en).clicked() { self.prefs.lang = "ru".into(); }
                             if btn_sm(ui, &pal, V::Chip, None, "English", en).clicked() { self.prefs.lang = "en".into(); }
                         });
-                        ui.label(RichText::new(if en { "Below you can download free music from open libraries. YouTube and SoundCloud play by pasted link without keys; for search inside them add a free key. Everything plays inside the app. You can change this later in Settings." } else { "Ниже можно скачать бесплатную музыку из открытых библиотек. YouTube и SoundCloud играют по вставленной ссылке без ключей; для поиска внутри них добавьте бесплатный ключ. Вся музыка играет внутри приложения. Позже всё можно изменить в Настройках." }).color(pal.mut_));
+                        ui.label(RichText::new(if en { "You can search YouTube through yt-dlp without an API key. To play a YouTube or SoundCloud link, paste it into Search. Playback modes are in Settings." } else { "В режиме yt-dlp искать на YouTube можно без ключа API. Чтобы открыть ссылку YouTube или SoundCloud, вставьте её в поиск. Режим воспроизведения можно выбрать в настройках." }).color(pal.mut_));
                         ui.add_space(8.0);
                         self.keys_ui(ui);
                         ui.add_space(12.0);

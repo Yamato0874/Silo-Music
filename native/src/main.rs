@@ -13,6 +13,7 @@ mod i18n;
 mod import;
 mod pages;
 mod platform;
+mod search_request;
 mod shell;
 mod taste;
 mod theme;
@@ -73,7 +74,7 @@ fn main() {
     // SILO_DATA_DIR — отдельная папка данных для самопроверок, чтобы тесты не трогали настоящую базу
     let dir = std::env::var_os("SILO_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("app.silo.player.native"));
     let _ = std::fs::create_dir_all(&dir);
-    platform::register_app_id(&dir);
+    if !testing { platform::register_app_id(&dir); }
     // отложенный перенос из основной версии (кнопка в Настройках → Данные)
     let pending = dir.join("pending-import.db");
     if pending.exists() {
@@ -89,8 +90,10 @@ fn main() {
         Err(e) => { let _ = rfd::MessageDialog::new().set_title("Silo").set_description(format!("Не удалось открыть базу: {e}")).show(); return; }
     };
     // первый запуск — с чистого листа: из основной версии переносятся только ключи сервисов
-    if fresh { copy_keys(&db); }
-    embed_keys(&db);
+    if !testing {
+        if fresh { copy_keys(&db); }
+        embed_keys(&db);
+    }
     let backend = Arc::new(backend::App { db: Mutex::new(db), music_dir: dir.join("Music") });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
     let handle = rt.handle().clone();

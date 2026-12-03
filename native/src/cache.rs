@@ -59,7 +59,6 @@ impl Cache {
         let p = self.enhanced_path(key);
         std::fs::metadata(&p).ok().filter(|m| m.len() > 1024).map(|_| p)
     }
-    pub fn is_inflight(&self, key: &str) -> bool { self.st.lock().unwrap().inflight.contains(key) }
     /// Занять загрузку: false — уже идёт, или недавно не удалась.
     pub fn begin(&self, key: &str, now: f64) -> bool {
         let mut s = self.st.lock().unwrap();

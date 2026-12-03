@@ -49,7 +49,7 @@ pub struct Deck {
     pub token: u64,
     buf: Mutex<VecDeque<f32>>,
     eof: AtomicBool,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     seek_req: Mutex<Option<f64>>,
     consumed: AtomicU64,
     base: AtomicU64,
@@ -67,7 +67,7 @@ impl Deck {
             token,
             buf: Mutex::new(VecDeque::new()),
             eof: AtomicBool::new(false),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             seek_req: Mutex::new(None),
             consumed: AtomicU64::new(0),
             base: AtomicU64::new(0f64.to_bits()),
@@ -517,7 +517,8 @@ impl Biquad {
         match kind {
             0 | 2 => {
                 // полки с S = 1
-                let alpha = sw / 2.0 * ((a + 1.0 / a) * (1.0 / 1.0 - 1.0) + 2.0).sqrt();
+                // Наклон полки S = 1.
+                let alpha = sw / 2.0 * 2.0_f64.sqrt();
                 let sa = 2.0 * a.sqrt() * alpha;
                 if kind == 0 {
                     b0 = a * ((a + 1.0) - (a - 1.0) * cw + sa); b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cw); b2 = a * ((a + 1.0) - (a - 1.0) * cw - sa);
@@ -583,12 +584,22 @@ impl HttpSource {
     fn open_ytdlp(vid: &str, exe: &str, cancel: Arc<AtomicBool>) -> Result<HttpSource, String> {
         let mut child = crate::ytdlp::audio_pipe(exe, vid)?;
         let mut out = child.stdout.take().ok_or("yt-dlp: нет вывода")?;
+        let stderr = child.stderr.take().map(crate::ytdlp::read_pipe);
         let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None }), Condvar::new()));
         let (st2, c2) = (st.clone(), cancel.clone());
         // трек сменили или закрыли: останавливаем yt-dlp вместе с Node, даже если он ждёт сеть и ничего не пишет
         let finished = Arc::new(AtomicBool::new(false));
-        { let (pid, c3, f3) = (child.id(), cancel.clone(), finished.clone());
-          std::thread::spawn(move || { while !f3.load(Relaxed) { if c3.load(Relaxed) { crate::ytdlp::kill_tree(pid); break; } std::thread::sleep(Duration::from_millis(100)); } }); }
+        let abort = Arc::new(AtomicBool::new(false));
+        let (pid, stop, timed_out, done) = (child.id(), cancel.clone(), abort.clone(), finished.clone());
+        std::thread::spawn(move || {
+            while !done.load(Relaxed) {
+                if stop.load(Relaxed) || timed_out.load(Relaxed) {
+                    crate::ytdlp::kill_tree(pid);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
@@ -601,19 +612,27 @@ impl HttpSource {
             }
             let ok = child.wait().map(|s| s.success()).unwrap_or(false);
             finished.store(true, Relaxed);
+            let error = if ok { None } else {
+                let bytes = stderr.and_then(|reader| reader.join().ok()).unwrap_or_default();
+                Some(if bytes.is_empty() { "yt-dlp завершился с ошибкой".into() } else { crate::ytdlp::last_line(&bytes) })
+            };
             let mut b = st2.0.lock().unwrap();
-            if !ok && b.data.is_empty() { b.err = Some(crate::ytdlp::last_error()); }
+            if b.err.is_none() { b.err = error; }
             b.done = true;
             b.len = Some(b.data.len() as u64);
             st2.1.notify_all();
         });
-        // m4a нужно дочитать целиком перед разбором? нет: у звука YouTube заголовок moov в начале
         let (m, cv) = &*st;
         let mut b = m.lock().unwrap();
-        while b.data.len() < 64 * 1024 && !b.done {
-            let (nb, to) = cv.wait_timeout(b, Duration::from_secs(40)).unwrap();
-            b = nb;
-            if to.timed_out() { return Err("yt-dlp не отвечает".into()); }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while b.data.len() < 16 * 1024 && !b.done {
+            if cancel.load(Relaxed) { return Err("Загрузка трека отменена".into()); }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                abort.store(true, Relaxed);
+                return Err("yt-dlp не начал передачу звука вовремя".into());
+            }
+            b = cv.wait_timeout(b, remaining.min(Duration::from_millis(100))).unwrap().0;
         }
         if b.data.is_empty() { return Err(b.err.clone().unwrap_or_else(|| "yt-dlp: пустой ответ".into())); }
         drop(b);
@@ -655,8 +674,10 @@ impl HttpSource {
 }
 impl Read for HttpSource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
         let (m, cv) = &*self.st;
         let mut b = m.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let have = b.data.len() as u64;
             if self.pos < have {
@@ -665,8 +686,18 @@ impl Read for HttpSource {
                 self.pos += n as u64;
                 return Ok(n);
             }
-            if b.done || self.cancel.load(Relaxed) { return Ok(0); }
-            b = cv.wait_timeout(b, Duration::from_millis(200)).unwrap().0;
+            if self.cancel.load(Relaxed) { return Ok(0); }
+            if b.done {
+                return match &b.err {
+                    Some(e) => Err(std::io::Error::other(e.clone())),
+                    None => Ok(0),
+                };
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "звук не поступает из сети"));
+            }
+            b = cv.wait_timeout(b, remaining.min(Duration::from_millis(200))).unwrap().0;
         }
     }
 }
@@ -698,8 +729,7 @@ fn ext_of(s: &str) -> Option<String> {
 fn spawn_decoder(sh: Arc<Shared>, deck: Arc<Deck>, src: Src, rt: tokio::runtime::Handle) {
     std::thread::Builder::new().name("decoder".into()).spawn(move || {
         if let Err(e) = decode(&sh, &deck, src, &rt) {
-            if !deck.cancel.load(Relaxed) {
-                deck.eof.store(true, Relaxed);
+            if !deck.cancel.swap(true, Relaxed) {
                 let _ = sh.events.send(Event::Error(deck.token, e));
                 if let Ok(r) = sh.repaint.lock() { if let Some(f) = r.as_ref() { f(); } }
             }
@@ -707,16 +737,25 @@ fn spawn_decoder(sh: Arc<Shared>, deck: Arc<Deck>, src: Src, rt: tokio::runtime:
     }).ok();
 }
 
+#[cfg(test)]
+#[test]
+fn failing_decoder_does_not_finish_the_track() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let deck = Deck::new(7, 180.0, 1.0);
+    spawn_decoder(shared, deck.clone(), Src::File(String::new()), rt.handle().clone());
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Error(7, _))));
+    assert!(!deck.drained(), "a decoder failure must not trigger Ended or gapless playback");
+}
+
 fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Result<(), String> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = deck.cancel.clone();
     let (ms, ext): (Box<dyn MediaSource>, Option<String>) = match &src {
         Src::File(p) => (Box::new(std::fs::File::open(p).map_err(|e| format!("файл не открылся: {e}"))?), ext_of(p)),
         Src::Url(u) => (Box::new(HttpSource::open(u, rt, cancel.clone())?), ext_of(u)),
         Src::Ytdlp(v, exe) => (Box::new(HttpSource::open_ytdlp(v, exe, cancel.clone())?), Some("m4a".into())),
     };
-    struct CancelOnDrop(Arc<AtomicBool>);
-    impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.store(true, Relaxed); } }
-    let _guard = CancelOnDrop(cancel);
     let mss = MediaSourceStream::new(ms, Default::default());
     let mut hint = Hint::new();
     if let Some(e) = &ext { hint.with_extension(e); }
@@ -773,6 +812,7 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
             Ok(Some(p)) => p,
             Ok(None) => { deck.eof.store(true, Relaxed); continue; }
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => { deck.eof.store(true, Relaxed); continue; }
+            Err(symphonia::core::errors::Error::IoError(e)) => return Err(format!("ошибка чтения: {e}")),
             Err(e) => {
                 if deck.started.load(Relaxed) { deck.eof.store(true, Relaxed); continue; }
                 return Err(format!("ошибка чтения: {e}"));

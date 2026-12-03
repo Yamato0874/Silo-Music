@@ -68,6 +68,7 @@ pub fn bench(app: &mut SiloApp, ctx: &egui::Context) {
 pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
     let Ok(mode) = std::env::var("SILO_SELFTEST") else { return };
     if mode == "enhance" { selftest_enhance(app, ctx); return; }
+    let test_failure = mode == "ytdlp-failure";
     let t = ctx.input(|i| i.time);
     let st = app.bench_step;
     let log = |app: &SiloApp, what: &str| eprintln!("[selftest t={:.1}] {what}: route={} playing={} pos={:.1} dur={:.1} results={} toasts={:?}", ctx.input(|i| i.time), app.route_name(), app.ps.playing, app.ps.pos, app.ps.dur, app.demo_result_count(), app.toasts.iter().map(|x| x.text.clone()).collect::<Vec<_>>());
@@ -82,10 +83,31 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
             app.tab = Tab::Search; app.demo_query("кино группа крови");
             app.bench_step = 1; app.selftest_at = t; log(app, "search sent");
         }
-        1 if app.demo_result_count() > 0 => { log(app, "results"); if let Some(tr) = app.demo_first_result() { eprintln!("[selftest] first = {} / {} / {}s / {}", tr.name, tr.artist, tr.duration, tr.id); app.play(vec![tr], 0, false); } app.bench_step = 2; app.selftest_at = t; }
+        1 if app.demo_result_count() > 0 => {
+            log(app, "results");
+            if let Some(tr) = app.demo_first_result() {
+                eprintln!("[selftest] first = {} / {} / {}s / {}", tr.name, tr.artist, tr.duration, tr.id);
+                let mut queue = vec![tr];
+                if test_failure {
+                    queue.push(crate::ytdlp::yt_track("dQw4w9WgXcQ", "Next track", "Fixture", 180));
+                }
+                app.play(queue, 0, false);
+            }
+            app.bench_step = 2;
+            app.selftest_at = t;
+        }
         1 if t - app.selftest_at > 15.0 => { log(app, "NO RESULTS"); std::process::exit(2); }
+        2 if test_failure => {
+            if app.pos != 0 { log(app, "ERROR: skipped the failed track"); std::process::exit(3); }
+            if app.toasts.iter().any(|toast| toast.text.contains("fixture: media unavailable")) {
+                log(app, "media error displayed; original track retained");
+                std::process::exit(if app.route_name() == "none" && !app.ps.playing { 0 } else { 4 });
+            }
+            if t - app.selftest_at > 12.0 { log(app, "ERROR: playback failure was not displayed"); std::process::exit(5); }
+        }
         2 if std::env::var("SILO_HOLD").is_ok() => { if t - app.selftest_at > 3.0 { log(app, "playing (удержание для замера)"); app.bench_step = 99; } }
-        2 if t - app.selftest_at > 3.0 => { log(app, "playing 3s"); app.seek(14.0); app.bench_step = 3; app.selftest_at = t; }
+        2 if mode == "ytdlp" && t - app.selftest_at > 28.0 => { log(app, "NO AUDIO"); std::process::exit(6); }
+        2 if app.ps.pos >= 0.5 || (mode != "ytdlp" && t - app.selftest_at > 3.0) => { log(app, "audio started"); app.seek(14.0); app.bench_step = 3; app.selftest_at = t; }
         3 if t - app.selftest_at > 1.5 => { log(app, "after seek (during download)"); app.bench_step = 4; app.selftest_at = t; }
         4 if t - app.selftest_at > 7.0 => { log(app, "after download"); app.seek(2.0); app.bench_step = 5; app.selftest_at = t; }
         5 if t - app.selftest_at > 2.0 => { log(app, "after seek back to 2s"); app.toggle(); app.bench_step = 6; app.selftest_at = t; }

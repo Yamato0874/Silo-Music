@@ -397,20 +397,34 @@ pub async fn deezer_search(s: &App, q: &str, limit: u32) -> R<Vec<Track>> {
     let _ = db(s).cache_put(&ck, &serde_json::to_string(&v).unwrap_or_default());
     Ok(v)
 }
-/// Подсказки при вводе: несколько результатов YouTube через yt-dlp (без квоты), кэш в базе на 6 часов.
-pub async fn suggest_tracks(s: &App, query: String) -> R<Vec<Track>> {
-    let q = query.trim().to_lowercase();
-    if q.chars().count() < 2 || ytdlp_mode().is_none() { return Ok(vec![]); }
-    let ck = format!("sug:{q}");
-    if let Some(v) = db(&s).cache_get(&ck, 6 * 3600).map_err(e)?.and_then(|j| serde_json::from_str::<Vec<Track>>(&j).ok()) { return Ok(v); }
-    let key = setting(&s, "youtube_api_key")?;
-    let mut v = ytw::search(&key, &q, 8).await.map_err(yt_err)?;
-    let kept = ytw::keep_music(&key, v.clone()).await.unwrap_or_else(|_| v.clone());
-    v = kept;
-    drop_banned(&s, &mut v);
-    v.truncate(6);
-    let _ = db(&s).cache_put(&ck, &serde_json::to_string(&v).unwrap_or_default());
-    Ok(v)
+async fn search_youtube_mirrors(q: &str) -> Option<Vec<Track>> {
+    let (_, found) = tokio::time::timeout(std::time::Duration::from_secs(6), silo_core::ytmatch::free_search(q, 0)).await.ok()??;
+    Some(found.iter().map(|c| crate::ytdlp::yt_track(&c.vid, &c.title, &c.channel, c.duration)).collect())
+}
+
+pub async fn search_with_ytdlp(s: &App, exe: String, q: &str, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> R<Vec<Track>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ck = format!("yt:dlp:search:{}", q.to_lowercase());
+    if let Some(v) = db(s).cache_get(&ck, 900).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()) {
+        return Ok(v);
+    }
+    let query = q.to_string();
+    let cancel_process = cancel.clone();
+    let started = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || crate::ytdlp::search(&exe, &query, 20, &cancel_process))
+        .await.map_err(e)?;
+    if cancel.load(Relaxed) { return result; }
+    match result {
+        Ok(v) if !v.is_empty() => {
+            crate::app::diag(&format!("поиск yt-dlp: {} результатов за {:.1} с", v.len(), started.elapsed().as_secs_f64()));
+            if let Ok(json) = serde_json::to_string(&v) { let _ = db(s).cache_put(&ck, &json); }
+            Ok(v)
+        }
+        other => {
+            if let Err(error) = &other { crate::app::diag(&format!("поиск yt-dlp: {error}")); }
+            search_youtube_mirrors(q).await.map_or(other, Ok)
+        }
+    }
 }
 static FREE_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Трек Deezer → видео YouTube при нажатии play. Порядок: кэш в базе → YouTube Data API (1 поиск) → Piped/Invidious.

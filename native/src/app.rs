@@ -318,6 +318,9 @@ impl SiloApp {
 
     pub fn play(&mut self, list: Vec<Track>, i: usize, keep_wave: bool) {
         if list.is_empty() { return; }
+        self.yt_retry_at = None;
+        self.yt_retry.clear();
+        self.yt_alt.clear();
         if !keep_wave { self.wave = false; }
         let n = list.len();
         self.queue = list;
@@ -379,7 +382,7 @@ impl SiloApp {
         }
     }
     pub fn set_playing(&mut self, p: bool) {
-        match self.route { Route::Embed => if p && self.embed_pending.is_some() { self.open_pending_embed(true); } else if let Some(e) = self.embed.as_mut() { if p { e.play() } else { e.pause() } }, Route::Engine => self.eng.set_playing(p), _ => {} }
+        match self.route { Route::Embed => if p && self.embed_pending.is_some() { self.open_pending_embed(true); } else if let Some(e) = self.embed.as_mut() { if p { e.play() } else { e.pause() } }, Route::Engine => self.eng.set_playing(p), Route::None if p && self.cur().is_some() => self.cur_key.clear(), _ => {} }
     }
     pub fn seek(&mut self, sec: f64) {
         let now = self.ctx.input(|i| i.time);
@@ -550,7 +553,7 @@ impl SiloApp {
     pub fn ytdlp_exe(&self) -> Option<String> {
         if self.prefs.yt_mode != "ytdlp" { return None; }
         // поиск файла — раз в несколько секунд, а не каждый кадр
-        thread_local! { static C: std::cell::RefCell<(f64, String, Option<String>)> = Default::default(); }
+        thread_local! { static C: std::cell::RefCell<(f64, String, Option<String>)> = const { std::cell::RefCell::new((f64::NEG_INFINITY, String::new(), None)) }; }
         let now = self.ctx.input(|i| i.time);
         C.with(|c| {
             let mut c = c.borrow_mut();
@@ -567,7 +570,7 @@ impl SiloApp {
     fn src_for(&self, t: &Track) -> Option<(Src, bool)> {
         let key = crate::cache::key(&t.id);
         let file = |p: std::path::PathBuf| Src::File(p.to_string_lossy().to_string());
-        let embed_only = t.source == "soundcloud" || (t.source == "youtube" && (self.ytdlp_exe().is_none() || self.force_embed.contains(&t.id)));
+        let embed_only = t.source == "soundcloud" || (t.source == "youtube" && (self.prefs.yt_mode != "ytdlp" || self.force_embed.contains(&t.id)));
         if !embed_only {
             if self.prefs.upscale == 2 && self.enh.ready() { if let Some(p) = self.cache.enhanced(&key) { return Some((file(p), true)); } }
             if t.source != "local" { if let Some(p) = self.cache.orig(&key) { return Some((file(p), false)); } }
@@ -589,12 +592,16 @@ impl SiloApp {
         let (cache, ctx) = (self.cache.clone(), self.ctx.clone());
         if t.source == "youtube" {
             let Some(exe) = self.ytdlp_exe() else { return };
+            static PREFETCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let Ok(slot) = PREFETCH.try_acquire() else { return };
             if !cache.begin(&key, now) { return; }
             let vid = t.id.trim_start_matches("youtube:").to_string();
             self.rt.spawn_blocking(move || {
+                let _slot = slot;
+                let started = std::time::Instant::now();
                 let (tmp, dst) = (cache.tmp_for(&key, "m4a"), cache.path_for(&key, "m4a"));
                 let r = crate::ytdlp::audio_file(&exe, &vid, &tmp).and_then(|_| std::fs::rename(&tmp, &dst).map_err(|e| e.to_string()));
-                cache.finish(&key, r.is_ok().then_some(dst), now);
+                cache.finish(&key, r.is_ok().then_some(dst), now + started.elapsed().as_secs_f64());
                 ctx.request_repaint();
             });
         } else if t.audio.starts_with("http") {
@@ -614,7 +621,7 @@ impl SiloApp {
     fn prefetch_tick(&mut self, now: f64) {
         if now - self.prefetch_at < 1.0 { return; }
         self.prefetch_at = now;
-        if self.pos < 0 || self.queue.is_empty() { return; }
+        if self.pos < 0 || self.queue.is_empty() || !self.ps.playing || self.ps.pos < 1.0 { return; }
         let p = self.pos as usize;
         let ahead: Vec<Track> = (1..=3).filter_map(|k| self.order.get(p + k).and_then(|i| self.queue.get(*i)).cloned()).collect();
         let mut keep: HashSet<String> = ahead.iter().map(|t| crate::cache::key(&t.id)).collect();
@@ -664,36 +671,47 @@ impl SiloApp {
                     self.apply_engine_prefs();
                     self.on_track_changed();
                 }
-                Event::Error(t, m) if t == self.token => {
+                Event::Error(t, m) if t == self.token && self.route == Route::Engine && !self.cur_key.is_empty() => {
                     let cur = self.cur().cloned();
                     let yt = cur.as_ref().filter(|c| c.source == "youtube" && self.ytdlp_exe().is_some() && !self.force_embed.contains(&c.id));
                     let now = self.ctx.input(|i| i.time);
+                    self.eng.stop();
+                    self.preloaded = None;
+                    self.route = Route::None;
                     if let Some(c) = yt {
-                        // yt-dlp не отдал звук: повторяем тем же yt-dlp (второй раз другим клиентом YouTube), официальный плеер не включаем
                         if let Some(p) = self.cache.orig(&crate::cache::key(&c.id)) { let _ = std::fs::remove_file(p); }
-                        let bot = m.contains("not a bot") || m.contains("Sign in to confirm");
                         let n = *self.yt_retry.get(&c.id).unwrap_or(&0);
                         diag(&format!("yt-dlp не отдал звук ({}, попытка {}): {m}", c.id, n + 1));
-                        if n < if bot { 3 } else { 2 } {
+                        if n < 2 {
                             self.yt_retry.insert(c.id.clone(), n + 1);
                             self.yt_alt.insert(c.id.clone(), n + 1);
                             self.yt_retry_at = Some((c.id.clone(), now + if n == 0 { 0.3 } else { 1.5 * n as f64 }));
                         } else {
-                            // не вышло за несколько попыток: тихо идём к следующему треку
                             self.yt_retry.remove(&c.id);
-                            self.ended();
+                            self.yt_alt.remove(&c.id);
+                            self.toast(format!("{}: {m}", self.t("ytDlpFail")), ToastKind::Error);
                         }
-                        self.preloaded = None;
                     } else {
                         self.err(format!("{}: {m}", cur.as_ref().map(|c| c.name.clone()).unwrap_or_default()));
-                        if cur.as_ref().is_some_and(|c| c.source == "youtube") { self.ended(); }
                     }
                 }
+                Event::Error(t, _) if Some(t) == self.preloaded.as_ref().map(|p| p.0) => self.eng.cancel_preload(),
                 _ => {}
             }
         }
         // отложенный повтор yt-dlp для текущего трека
-        if let Some((id, at)) = self.yt_retry_at.clone() { if now >= at { self.yt_retry_at = None; if self.cur().is_some_and(|c| c.id == id) { self.cur_key.clear(); } } }
+        if let Some((id, at)) = self.yt_retry_at.clone() {
+            if self.cur_key.is_empty() || !self.cur().is_some_and(|c| c.id == id) {
+                self.yt_retry_at = None;
+                self.yt_retry.remove(&id);
+                self.yt_alt.remove(&id);
+            } else if now >= at {
+                self.yt_retry_at = None;
+                self.cur_key.clear();
+            } else {
+                self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(at - now));
+            }
+        }
         // смена текущего трека
         let key = self.cur().map(|c| format!("{}#{}", c.id, self.pos)).unwrap_or_default();
         if key != self.cur_key {
@@ -725,8 +743,8 @@ impl SiloApp {
             if let Some(n) = self.next_track().cloned() {
                 let ok = n.source != "deezer" || n.kind == "preview";
                 if let (true, Some((src, enh))) = (ok, self.src_for(&n)) {
-                    // YouTube без файла: ждём, пока подготовка его скачает, и не запускаем второй yt-dlp
-                    let waiting = matches!(src, Src::Ytdlp(..)) && self.cache.is_inflight(&crate::cache::key(&n.id));
+                    // Для YouTube единственный способ фоновой подготовки — скачивание в кэш.
+                    let waiting = matches!(src, Src::Ytdlp(..));
                     let same = self.preloaded.as_ref().is_some_and(|p| p.1 == n.id);
                     // улучшенная версия появилась после предзагрузки оригинала: заменяем
                     let upgrade = same && enh && !self.preloaded_enh;
@@ -833,6 +851,12 @@ impl SiloApp {
                 self.preloaded = None;
                 self.eng.play(tok, src, tr.duration as f64, start, autoplay, speed);
                 self.route = Route::Engine;
+            }
+            None if tr.source == "youtube" && self.prefs.yt_mode == "ytdlp" && !self.force_embed.contains(&tr.id) => {
+                self.eng.stop();
+                self.close_embed();
+                self.route = Route::None;
+                self.toast(self.t("ytDlpMissing"), ToastKind::Error);
             }
             None if tr.source == "youtube" || tr.source == "soundcloud" => {
                 self.eng.stop();
