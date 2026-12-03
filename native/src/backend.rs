@@ -397,14 +397,9 @@ pub async fn deezer_search(s: &App, q: &str, limit: u32) -> R<Vec<Track>> {
     let _ = db(s).cache_put(&ck, &serde_json::to_string(&v).unwrap_or_default());
     Ok(v)
 }
-async fn search_youtube_mirrors(q: &str) -> Option<Vec<Track>> {
-    let (_, found) = tokio::time::timeout(std::time::Duration::from_secs(6), silo_core::ytmatch::free_search(q, 0)).await.ok()??;
-    Some(found.iter().map(|c| crate::ytdlp::yt_track(&c.vid, &c.title, &c.channel, c.duration)).collect())
-}
-
 pub async fn search_with_ytdlp(s: &App, exe: String, q: &str, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> R<Vec<Track>> {
     use std::sync::atomic::Ordering::Relaxed;
-    let ck = format!("yt:dlp:search:{}", q.to_lowercase());
+    let ck = format!("yt:dlp:songs:{}", q.to_lowercase());
     if let Some(v) = db(s).cache_get(&ck, 900).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()) {
         return Ok(v);
     }
@@ -422,7 +417,7 @@ pub async fn search_with_ytdlp(s: &App, exe: String, q: &str, cancel: std::sync:
         }
         other => {
             if let Err(error) = &other { crate::app::diag(&format!("поиск yt-dlp: {error}")); }
-            search_youtube_mirrors(q).await.map_or(other, Ok)
+            other
         }
     }
 }
@@ -763,6 +758,7 @@ pub async fn echo_mix(
     slots.retain(|sl| tags.contains(&sl.tag));
     let mut pool: HashMap<String, Vec<Track>> = HashMap::new();
     let mut last_err = None;
+    let mut requests = Vec::new();
     for tag in &tags {
         let explore = !slots.iter().any(|sl| &sl.tag == tag && !sl.explore);
         let p = SearchParams {
@@ -776,9 +772,6 @@ pub async fn echo_mix(
             ..Default::default()
         };
         let qt = silo_core::taxonomy::get().query_tags(tag);
-        let mut cand: Vec<Track> = vec![];
-        // скачанные треки с подходящими тегами
-        cand.extend(local.iter().filter(|t| t.tags.iter().any(|x| qt.contains(x))).cloned());
         // YouTube и SoundCloud: не больше двух жанров за подборку (экономия квоты YouTube)
         let pos = tags.iter().position(|x| x == tag);
         let ext = pos.map_or(false, |i| i < 2);
@@ -790,21 +783,29 @@ pub async fn echo_mix(
         // при исчерпанной квоте тихо пропускаем (сообщение один раз)
         // источники опрашиваются параллельно: подборка собирается быстрее
         let region = match seed_lang.as_deref() { Some("en") => "US", Some("de") => "DE", Some("fr") => "FR", Some("es") => "ES", _ => "RU" };
+        let (dlp, yt_key, fav, sc_id, sc_sec, id) = (&dlp, &yt_key, &fav, &sc_id, &sc_sec, &id);
+        requests.push(async move {
         let yt_f = async {
             if pos != Some(0) || !has_yt { return None; }
-            Some(if let Some(exe) = &dlp {
+            Some(if let Some(exe) = dlp {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 search_with_ytdlp(s, exe.clone(), &text, cancel).await.map(|mut tracks| {
                     tracks.retain(|t| t.duration == 0 || (60..=720).contains(&t.duration));
                     tracks
                 })
             } else {
-                yt_genre_tracks(s, &yt_key, &text, region, &fav).await
+                yt_genre_tracks(s, yt_key, &text, region, fav).await
             })
         };
-        let sc_f = async { if ext && has_sc { Some(soundcloud::search(&sc_id, &sc_sec, &text, 10).await) } else { None } };
-        let jam_f = async { if has_jam { jamendo::search(&id, &p).await } else { Ok(vec![]) } };
-        let (ytr, scr, jam) = futures::join!(yt_f, sc_f, jam_f);
+        let sc_f = async { if ext && has_sc { Some(soundcloud::search(sc_id, sc_sec, &text, 10).await) } else { None } };
+        let jam_f = async { if has_jam { jamendo::search(id, &p).await } else { Ok(vec![]) } };
+        (tag, qt, futures::join!(yt_f, sc_f, jam_f))
+        });
+    }
+    use futures::StreamExt;
+    let mut results = futures::stream::iter(requests).buffered(3);
+    while let Some((tag, qt, (ytr, scr, jam))) = results.next().await {
+        let mut cand: Vec<Track> = local.iter().filter(|t| t.tags.iter().any(|x| qt.contains(x))).cloned().collect();
         match ytr {
             Some(Ok(mut v)) => { for t in &mut v { if t.tags.is_empty() { t.tags = qt.clone(); } } cand.extend(v); }
             Some(Err(x)) => { if !out_info.errors.contains(&x) { out_info.errors.push(x); } }
@@ -984,7 +985,7 @@ pub mod ytw {
         tokio::task::spawn_blocking(move || crate::ytdlp::json(&exe, &args)).await.map_err(|e| silo_core::Error::Msg(e.to_string()))?.map_err(silo_core::Error::Msg)
     }
     pub async fn search(key: &str, q: &str, limit: u32) -> Result<Vec<Track>> {
-        match dlp() { Some(exe) => Ok(crate::ytdlp::tracks_of(&run(exe, vec!["--flat-playlist".into(), "-J".into(), format!("ytsearch{limit}:{q}")]).await?)), None => youtube::search(key, q, limit).await }
+        match dlp() { Some(exe) => Ok(crate::ytdlp::tracks_of(&run(exe, vec!["--flat-playlist".into(), "-J".into(), "--playlist-end".into(), limit.to_string(), crate::ytdlp::song_search_url(q)]).await?)), None => youtube::search(key, q, limit).await }
     }
     pub async fn keep_music(key: &str, v: Vec<Track>) -> Result<Vec<Track>> {
         // без API: музыка — то, что по длине похоже на трек

@@ -231,5 +231,10 @@ pub async fn keep_music(key: &str, tracks: Vec<Track>) -> Result<Vec<Track>> {
 /// Не больше `n` треков одного исполнителя.
 pub fn cap_artist(v: &mut Vec<Track>, n: usize) {
     let mut c: std::collections::HashMap<String, usize> = Default::default();
-    v.retain(|t| { let k = c.entry(t.artist.to_lowercase()).or_insert(0); *k += 1; *k <= n });
+    v.retain(|t| {
+        if t.artist.trim().is_empty() { return true; }
+        let k = c.entry(t.artist.to_lowercase()).or_insert(0);
+        *k += 1;
+        *k <= n
+    });
 }

@@ -33,6 +33,7 @@ impl Video {
         let s2 = sh.clone();
         rt.spawn_blocking(move || {
             let url = match crate::ytdlp::video_url(&exe, &vid) { Ok(u) => u, Err(e) => { *s2.status.lock().unwrap() = e; ctx.request_repaint(); return; } };
+            if s2.stop.load(Relaxed) { return; }
             if let Err(e) = unsafe { run(&s2, &url, &ctx) } { *s2.status.lock().unwrap() = format!("видео: {e}"); ctx.request_repaint(); }
         });
         Video { sh, tex: None, aspect: 16.0 / 9.0 }

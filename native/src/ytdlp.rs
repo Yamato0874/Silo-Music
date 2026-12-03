@@ -62,10 +62,9 @@ pub fn set_quality(q: &str) { *QUALITY.lock().unwrap() = q.to_string(); }
 /// Формат для yt-dlp: низкое = 48 кбит/с (HE-AAC), среднее = 128 кбит/с, высокое = самый лучший m4a (256 кбит/с у Premium, иначе 128).
 fn audio_format() -> &'static str {
     match QUALITY.lock().unwrap().as_str() {
-        // 18 — mp4 360p со звуком AAC: запасной вариант, когда отдельных m4a-дорожек YouTube не дал
-        "low" => "139/bestaudio[ext=m4a][abr<=64]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18",
-        "high" => "141/bestaudio[ext=m4a]/140/bestaudio[acodec^=mp4a]/18",
-        _ => "bestaudio[ext=m4a]/140/bestaudio[acodec^=mp4a]/18",
+        "low" => "139[vcodec=none]/bestaudio[ext=m4a][abr<=64]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        "high" => "141[vcodec=none]/bestaudio[ext=m4a]/140[vcodec=none]/bestaudio[acodec^=mp4a]",
+        _ => "bestaudio[ext=m4a]/140[vcodec=none]/bestaudio[acodec^=mp4a]",
     }
 }
 
@@ -275,7 +274,7 @@ pub fn search(exe: &str, q: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<sil
     if cancel.load(Relaxed) { return Err("Поиск отменён".into()); }
     let mut child = cmd(exe)
         .args(["--no-warnings", "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0", "--flat-playlist", "-J"])
-        .arg(format!("ytsearch{n}:{q}"))
+        .args(["--playlist-end", &n.to_string(), &song_search_url(q)])
         .stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
     let stdout = read_pipe(child.stdout.take().unwrap());
@@ -316,7 +315,9 @@ pub fn tracks_of(v: &serde_json::Value) -> Vec<silo_core::model::Track> {
     v["entries"].as_array().cloned().unwrap_or_default().iter().filter_map(|e| {
         let id = e["id"].as_str()?;
         if id.len() != 11 { return None; }
-        let ch = e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or("");
+        let ch = e["artist"].as_str()
+            .or_else(|| e["artists"].as_array().and_then(|artists| artists.first()).and_then(|artist| artist.as_str()))
+            .or_else(|| e["channel"].as_str()).or_else(|| e["uploader"].as_str()).unwrap_or("");
         Some(yt_track(id, e["title"].as_str().unwrap_or(""), ch, e["duration"].as_f64().unwrap_or(0.0) as u32))
     }).collect()
 }
@@ -338,6 +339,10 @@ pub fn yt_track(id: &str, title: &str, channel: &str, dur: u32) -> silo_core::mo
 /// Процентное кодирование для адресов (кириллица, пробелы, &, #).
 pub fn urlenc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+pub fn song_search_url(q: &str) -> String {
+    format!("https://music.youtube.com/search?q={}#songs", urlenc(q))
 }
 
 #[cfg(test)]

@@ -320,7 +320,17 @@ pub fn compose(
 ) -> Vec<Track> {
     let mut cursor: HashMap<&str, usize> = HashMap::new();
     let mut out: Vec<Track> = vec![];
+    let mut available = Vec::new();
+    let mut available_tags = HashSet::new();
     for slot in slots {
+        if pool.get(&slot.tag).is_some_and(|tracks| !tracks.is_empty()) && available_tags.insert(slot.tag.as_str()) {
+            available.push(slot);
+        }
+    }
+    let minimum = slots.len().min(6);
+    let fallback = available.iter().copied().cycle().take(minimum * available.len());
+    for (index, slot) in slots.iter().chain(fallback).enumerate() {
+        if index >= slots.len() && out.len() >= minimum { break; }
         let Some(list) = pool.get(&slot.tag) else { continue };
         let cur = cursor.entry(slot.tag.as_str()).or_insert(0);
         while *cur < list.len() {
@@ -331,8 +341,9 @@ pub fn compose(
                 || played_keys.contains(&key)
                 || rated.get(&t.id) == Some(&-2)
                 || out.iter().any(|x| x.id == t.id || track_key(x) == key)
-                || out.iter().filter(|x| x.artist == t.artist).count() >= 2
-                || out.iter().rev().take(4).any(|x| x.artist == t.artist);
+                || (!t.artist.trim().is_empty()
+                    && (out.iter().filter(|x| x.artist == t.artist).count() >= 2
+                        || out.iter().rev().take(4).any(|x| x.artist == t.artist)));
             if !bad { out.push(t.clone()); break; }
         }
     }
@@ -527,6 +538,15 @@ mod tests {
         let mean = (0..20000).map(|_| r.beta(2.0, 6.0)).sum::<f64>() / 20000.0;
         assert!((mean - 0.25).abs() < 0.01, "{mean}");
     }
+    #[test]
+    fn sparse_mix_fills_from_the_genre_that_answered() {
+        let slots = ["rock", "jazz", "jazz"].map(|tag| Slot { tag: tag.into(), explore: false });
+        let pool = HashMap::from([("rock".into(), vec![tr("1", ""), tr("2", "B"), tr("3", ""), tr("4", "")])]);
+        let played = HashSet::from(["2".into()]);
+        let out = compose(&slots, &pool, &played, &HashSet::new(), &HashMap::new());
+        assert_eq!(out.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["1", "3", "4"]);
+    }
+
     #[test]
     fn compose_respects_artist_and_filters() {
         let mut pool = HashMap::new();

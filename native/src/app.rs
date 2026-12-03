@@ -135,6 +135,8 @@ pub struct SiloApp {
     wave_seed: Option<Vec<String>>,
     wave_artists: Option<Vec<SeedArtist>>,
     wave_busy: bool,
+    wave_generation: u64,
+    wave_advance: Option<(isize, isize)>,
     wave_retry: f64,
     pub wave_starting: bool,
     pub ratings: HashMap<String, i32>,
@@ -228,7 +230,7 @@ impl SiloApp {
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
             tab: Tab::Home, artist: String::new(), queue: vec![], order: vec![], pos: -1,
-            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_retry: 0.0, wave_starting: false,
+            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_generation: 0, wave_advance: None, wave_retry: 0.0, wave_starting: false,
             ratings: HashMap::new(), playlists: vec![], blocked: vec![],
             show_q: false, show_l: false, mini: false, viz: false, stage: false, karaoke: false,
             toasts: vec![], toast_id: 0, asks: vec![], pages: Pages::default(),
@@ -321,7 +323,7 @@ impl SiloApp {
         self.yt_retry_at = None;
         self.yt_retry.clear();
         self.yt_alt.clear();
-        if !keep_wave { self.wave = false; }
+        if !keep_wave { self.stop_wave(); }
         let n = list.len();
         self.queue = list;
         if self.prefs.shuffle { self.order = Self::shuffled(n, Some(i)); self.pos = 0; } else { self.order = (0..n).collect(); self.pos = i as isize; }
@@ -362,7 +364,7 @@ impl SiloApp {
         let n = self.next_pos(true);
         if n >= 0 { self.pos = n; self.cur_key.clear(); return; }
         // конец очереди волны: «Далее» не должен молчать, пока подгружается следующая порция
-        if self.prefs.autoplay || self.wave { let at = self.order.len() as isize; self.wave_busy = false; self.extend_wave(Some(at)); }
+        if self.prefs.autoplay || self.wave { self.extend_wave(Some(self.order.len() as isize)); }
     }
     fn ended(&mut self) {
         self.record(1.0);
@@ -445,6 +447,9 @@ impl SiloApp {
         async move { be::echo_mix(&b, 0, af, tags, lang, div, arts, strict).await }
     }
     pub fn start_wave(&mut self, seed: Option<Vec<String>>, artists: Option<Vec<SeedArtist>>) {
+        if self.wave_starting { return; }
+        self.stop_wave();
+        let generation = self.wave_generation;
         self.wave_seed = seed.clone();
         self.wave_artists = artists.clone();
         let tastes = seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
@@ -453,29 +458,41 @@ impl SiloApp {
         let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
         let t0 = std::time::Instant::now();
         self.spawn(f, move |a, r| {
+            if a.wave_generation != generation { return; }
             a.wave_starting = false;
             diag(&format!("волна собрана за {:.1} с: {} треков", t0.elapsed().as_secs_f64(), r.as_ref().map(|o| o.tracks.len()).unwrap_or(0)));
             match r {
                 Ok(o) if !o.tracks.is_empty() => { a.wave = true; a.play(o.tracks, 0, true); }
-                Ok(_) => a.err(a.t("echoEmpty")),
-                Err(e) => a.err(e),
+                Ok(_) => a.toast(a.t("echoEmpty"), ToastKind::Error),
+                Err(e) => { diag(&e); a.toast(e, ToastKind::Error); }
             }
         });
     }
-    pub fn stop_wave(&mut self) { self.wave = false; }
+    pub fn stop_wave(&mut self) {
+        self.wave = false;
+        self.wave_generation += 1;
+        self.wave_starting = false;
+        self.wave_busy = false;
+        self.wave_advance = None;
+        self.wave_retry = 0.0;
+    }
     pub fn radio(&mut self, t: &Track) {
         let arts = if t.artist.is_empty() { None } else { Some(vec![SeedArtist { name: t.artist.clone(), tags: t.tags.iter().take(3).cloned().collect() }]) };
         self.start_wave(Some(self.prefs.tastes.clone()), arts);
     }
     /// Подгрузить следующую порцию «Эхо» в конец очереди; then_pos — сразу перейти на первый новый трек.
     fn extend_wave(&mut self, then_pos: Option<isize>) {
+        if let Some(next) = then_pos { self.wave_advance = Some((self.pos, next)); }
         if self.wave_busy { return; }
         self.wave_busy = true;
+        let generation = self.wave_generation;
         let tastes = self.wave_seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
         let arts = self.wave_artists.clone().unwrap_or_else(|| if self.wave_seed.is_some() { vec![] } else { self.prefs.artists.clone() });
         let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
         self.spawn(f, move |a, r| {
+            if a.wave_generation != generation { return; }
             a.wave_busy = false;
+            let advance = a.wave_advance.take();
             match r {
                 Ok(o) => {
                     let have: std::collections::HashSet<String> = a.queue.iter().map(|x| x.id.clone()).collect();
@@ -485,7 +502,10 @@ impl SiloApp {
                     let n = more.len();
                     a.queue.extend(more);
                     a.order.extend(base..base + n);
-                    if let Some(p) = then_pos { a.pos = p; a.cur_key.clear(); }
+                    if let Some((from, next)) = advance.filter(|(from, _)| a.pos == *from) {
+                        debug_assert!(next > from);
+                        if next < a.order.len() as isize { a.pos = next; a.cur_key.clear(); }
+                    }
                     a.session_dirty = true;
                 }
                 Err(e) => { a.err(e); a.wave_retry = a.ctx.input(|i| i.time) + 30.0; }

@@ -357,26 +357,37 @@ impl SiloApp {
     fn echo_hero(&mut self, ui: &mut Ui, kicker: &str) {
         let pal = self.pal;
         let w = ui.available_width();
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 132.0), Sense::hover());
+        let button = if w < 360.0 { 44.0 } else { 64.0 };
+        let padding = 16.0;
+        let text_offset = 2.0 * padding + button;
+        let text_width = (w - text_offset - padding).max(1.0);
+        let title_y = if kicker.is_empty() { 21.0 } else { 38.0 };
+        let sub_y = title_y + 20.0;
+        let sub = match (self.wave, self.cur()) { (true, Some(c)) => format!("{} · {}", c.name, c.artist), _ => self.t("echoPitch").to_string() };
+        let sub_font = FontId::proportional(13.0);
+        let g = (!self.wave).then(|| ui.painter().layout(sub.clone(), sub_font.clone(), pal.mut_, text_width));
+        let height = (sub_y + g.as_ref().map_or(16.0, |g| g.size().y) + padding).max(button + 2.0 * padding);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
         // мягкий градиент от акцента
         let (a, b) = (mix(pal.panel, pal.acc, if self.wave { 0.32 } else { 0.18 }), pal.panel);
         // градиент внутри скруглённого прямоугольника: раньше квадратная заливка выступала за скруглённые углы
         paint_rounded_gradient(ui.painter(), r, 16.0, a, b);
         ui.painter().rect_stroke(r, CornerRadius::same(16), Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
-        let pc = Pos2::new(r.left() + 66.0, r.center().y);
-        let pr = Rect::from_center_size(pc, Vec2::splat(76.0));
-        let resp = ui.interact(pr, ui.id().with("hero"), Sense::click());
+        let pc = Pos2::new(r.left() + padding + button * 0.5, r.center().y);
+        let pr = Rect::from_center_size(pc, Vec2::splat(button));
+        let resp = ui.interact(pr, ui.scope_id().with("hero"), Sense::click());
         let h = ui.ctx().animate_bool(resp.id, resp.hovered());
-        ui.painter().circle_filled(pc, 38.0 + 2.0 * h, pal.acc);
-        if self.wave_starting { paint_spinner(ui, &pal, pr.shrink(22.0)); } else { paint_icon(ui.painter(), pr.shrink(24.0), if self.wave { "pause" } else { "play" }, pal.on_acc, true); }
+        ui.painter().circle_filled(pc, button * 0.5 - 2.0 + 2.0 * h, pal.acc);
+        let glyph = Rect::from_center_size(pc, Vec2::splat(button * 0.42));
+        if self.wave_starting { paint_spinner(ui, &pal, glyph); } else { paint_icon(ui.painter(), glyph, if self.wave { "pause" } else { "play" }, pal.on_acc, true); }
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !self.wave_starting { if self.wave { self.stop_wave(); } else { self.start_wave(None, None); } }
-        let x = r.left() + 124.0;
-        ui.painter().text(Pos2::new(x, r.top() + 26.0), Align2::LEFT_CENTER, kicker.to_uppercase(), FontId::proportional(12.0), pal.acc);
+        let x = r.left() + text_offset;
+        if !kicker.is_empty() { paint_trunc(ui, Pos2::new(x, r.top() + 17.0), kicker, FontId::proportional(12.0), pal.acc, text_width, Align2::LEFT_CENTER); }
         let title = if self.wave_starting { self.t("echoBuilding") } else if self.wave { self.t("echoPlaying") } else { self.t("startEcho") };
-        ui.painter().text(Pos2::new(x, r.top() + 54.0), Align2::LEFT_CENTER, title, bold(22.0), pal.fg);
-        let sub = match (self.wave, self.cur()) { (true, Some(c)) => format!("{} · {}", c.name, c.artist), _ => self.t("echoPitch").to_string() };
-        let g = ui.painter().layout(sub, FontId::proportional(13.0), pal.mut_, r.right() - x - 20.0);
-        ui.painter().galley(Pos2::new(x, r.top() + 72.0), g, pal.mut_);
+        paint_trunc(ui, Pos2::new(x, r.top() + title_y), title, bold(21.0), pal.fg, text_width, Align2::LEFT_CENTER);
+        let sub_pos = Pos2::new(x, r.top() + sub_y);
+        if let Some(g) = g { ui.painter().galley(sub_pos, g, pal.mut_); }
+        else { paint_trunc(ui, sub_pos, &sub, sub_font, pal.mut_, text_width, Align2::LEFT_TOP); }
     }
 
     fn shelf(&mut self, ui: &mut Ui, title: &str, tracks: Option<Tracks>, more: Option<Tab>) {
@@ -638,7 +649,6 @@ impl SiloApp {
             self.spawn(async move { be::search_all(&b, p).await.map(|r| (r.tracks, r.errors)) }, move |a, r| a.search_done(my, r));
             return;
         }
-        // текстовый поиск — только YouTube: в режиме yt-dlp через сам yt-dlp (без квоты), иначе YouTube Data API, а без ключа — Piped/Invidious
         let exe = self.ytdlp_exe();
         let online = self.online;
         self.spawn(async move {
@@ -650,9 +660,9 @@ impl SiloApp {
                 } else {
                     let key = be::setting(&b, "youtube_api_key").unwrap_or_default();
                     if !key.trim().is_empty() && be::ytdlp_mode().is_none() { be::yt_search(&b, key.trim(), &q, 20, 30 * 86400).await } else {
-                        match silo_core::ytmatch::free_search(&q, 0).await {
-                            Some((_, v)) => Ok(v.iter().map(|c| crate::ytdlp::yt_track(&c.vid, &c.title, &c.channel, c.duration)).collect()),
-                            None => Err("YouTube: нет ключа API, а бесплатные зеркала не ответили. Добавьте ключ в Настройках или включите режим yt-dlp.".into()),
+                        match crate::ytdlp::find("") {
+                            Some(path) => be::search_with_ytdlp(&b, path.to_string_lossy().into_owned(), &q, cancel).await,
+                            None => Err("Для поиска музыки на YouTube нужен yt-dlp или ключ YouTube API.".into()),
                         }
                     }
                 };
@@ -749,7 +759,7 @@ impl SiloApp {
         let en = self.en();
         self.load_missing();
         page_head(ui, &pal, self.t("echo"), self.t("echoHelp"), |_| {});
-        self.echo_hero(ui, crate::i18n::tr("echo", en));
+        self.echo_hero(ui, "");
         if let Some(m) = self.pages.missing.clone().filter(|m| !m.is_empty()) {
             ui.add_space(6.0);
             ui.label(RichText::new(format!("{}: {}. {}", self.t("echoNoKeys"), m.iter().map(|x| src_name(x, en)).collect::<Vec<_>>().join(", "), self.t("echoNoKeysHint"))).color(pal.mut_));
@@ -776,7 +786,7 @@ impl SiloApp {
     fn diversity_chips(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let en = self.en();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (m, k) in [("familiar", "dFamiliar"), ("balanced", "dBalanced"), ("discovery", "dDiscovery")] {
                 if btn_sm(ui, &pal, V::Chip, None, crate::i18n::tr(k, en), self.prefs.diversity == m).clicked() { self.prefs.diversity = m.into(); }
             }
