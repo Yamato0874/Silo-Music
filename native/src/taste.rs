@@ -49,35 +49,10 @@ pub struct Seed { pub tags: Vec<String>, pub lang: Option<String>, pub artists: 
 pub fn seed_for(ids: &[String], artists: &[silo_core::echo::SeedArtist]) -> Seed {
     let ns: Vec<&Node> = ids.iter().filter_map(|i| node(i)).collect();
     let tags = ns.iter().filter(|n| n.kind != "lang" && n.kind != "era").map(|n| n.id.clone()).collect();
-    let langs: Vec<&str> = ns.iter().filter(|n| n.kind == "lang").filter_map(|n| n.lang.as_deref()).collect();
-    let lang = preferred_language(&langs, artists).or_else(|| {
-        let mut inferred = ns.iter().filter_map(|n| n.lang.as_deref());
-        let first = inferred.next()?;
-        inferred.all(|lang| lang == first).then_some(first)
-    });
-    Seed { tags, lang: lang.map(str::to_owned), artists: artists.to_vec() }
-}
-
-fn preferred_language<'a>(selected: &[&'a str], artists: &[silo_core::echo::SeedArtist]) -> Option<&'a str> {
-    if let Some(first) = selected.first().filter(|first| selected.iter().all(|lang| lang == *first)) { return Some(*first); }
-    let russian = artists.iter().filter(|artist| {
-        artist.name.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'))
-            || artist.tags.iter().any(|tag| matches!(tag.to_lowercase().as_str(), "ru" | "russian" | "русский") || tag.to_lowercase().starts_with("russian "))
-    }).count();
-    (russian > artists.len() / 2 && (selected.is_empty() || selected.contains(&"ru"))).then_some("ru")
+    let mut langs: Vec<String> = ns.iter().filter_map(|n| n.lang.clone()).collect();
+    langs.dedup();
+    langs.sort(); langs.dedup();
+    Seed { tags, lang: if langs.len() == 1 { Some(langs[0].clone()) } else { None }, artists: artists.to_vec() }
 }
 pub fn taste_name(id: &str, en: bool) -> Option<String> { node(id).map(|n| name(n, en).to_string()) }
 pub fn taste_lang(id: &str) -> Option<String> { node(id).and_then(|n| n.lang.clone()) }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn russian_majority_resolves_mixed_tastes_without_overriding_explicit_language() {
-        let artists = ["Кино", "ДДТ", "Adele"].map(|name| silo_core::echo::SeedArtist { name: name.into(), tags: vec![] });
-        assert_eq!(preferred_language(&[], &artists), Some("ru"));
-        assert_eq!(preferred_language(&["en", "ru"], &artists), Some("ru"));
-        assert_eq!(preferred_language(&["en"], &artists), Some("en"));
-    }
-}

@@ -709,8 +709,7 @@ pub async fn echo_mix(
     let yt_key = setting(&s, "youtube_api_key")?;
     let (sc_id, sc_sec) = (setting(&s, "soundcloud_client_id")?, setting(&s, "soundcloud_client_secret")?);
     let has_jam = !id.trim().is_empty();
-    let dlp = ytdlp_mode().filter(|exe| !exe.is_empty());
-    let has_yt = dlp.is_some() || !yt_key.trim().is_empty();
+    let has_yt = !yt_key.trim().is_empty();
     let has_sc = !sc_id.trim().is_empty() && !sc_sec.trim().is_empty();
     let mut out_info = EchoOut::default();
     if !has_jam { out_info.missing.push("jamendo".into()); }
@@ -758,7 +757,6 @@ pub async fn echo_mix(
     slots.retain(|sl| tags.contains(&sl.tag));
     let mut pool: HashMap<String, Vec<Track>> = HashMap::new();
     let mut last_err = None;
-    let mut requests = Vec::new();
     for tag in &tags {
         let explore = !slots.iter().any(|sl| &sl.tag == tag && !sl.explore);
         let p = SearchParams {
@@ -772,57 +770,40 @@ pub async fn echo_mix(
             ..Default::default()
         };
         let qt = silo_core::taxonomy::get().query_tags(tag);
+        let mut cand: Vec<Track> = vec![];
+        // скачанные треки с подходящими тегами
+        cand.extend(local.iter().filter(|t| t.tags.iter().any(|x| qt.contains(x))).cloned());
         // YouTube и SoundCloud: не больше двух жанров за подборку (экономия квоты YouTube)
         let pos = tags.iter().position(|x| x == tag);
         let ext = pos.map_or(false, |i| i < 2);
         // разнообразие: примерно в половине запросов к жанру добавляется язык или регион (чтобы волна не крутила одно и то же)
         const FLAVOR: [&str; 14] = ["russian", "english", "spanish", "french", "german", "japanese", "korean", "italian", "portuguese", "turkish", "arabic", "hindi", "polish", "swedish"];
-        let flavor = if seed_lang.as_deref() == Some("ru") { "russian" } else if explore && rng.f() < 0.6 || rng.f() < 0.35 { FLAVOR[rng.below(FLAVOR.len())] } else { "" };
+        let flavor = if explore && rng.f() < 0.6 || rng.f() < 0.35 { FLAVOR[rng.below(FLAVOR.len())] } else { "" };
         let text = format!("{} {} music", qt.first().cloned().unwrap_or_else(|| tag.clone()), flavor).replace("  ", " ");
         // YouTube дорогой (100 ед. за поиск): только один жанр за подборку, результаты кэшируются на 3 суток;
         // при исчерпанной квоте тихо пропускаем (сообщение один раз)
         // источники опрашиваются параллельно: подборка собирается быстрее
         let region = match seed_lang.as_deref() { Some("en") => "US", Some("de") => "DE", Some("fr") => "FR", Some("es") => "ES", _ => "RU" };
-        let (dlp, yt_key, fav, sc_id, sc_sec, id) = (&dlp, &yt_key, &fav, &sc_id, &sc_sec, &id);
-        requests.push(async move {
-        let yt_f = async {
-            if pos != Some(0) || !has_yt { return None; }
-            Some(if let Some(exe) = dlp {
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                search_with_ytdlp(s, exe.clone(), &text, cancel).await.map(|mut tracks| {
-                    tracks.retain(|t| t.duration == 0 || (60..=720).contains(&t.duration));
-                    tracks
-                })
-            } else {
-                yt_genre_tracks(s, yt_key, &text, region, fav).await
-            })
-        };
-        let sc_f = async { if ext && has_sc { Some(soundcloud::search(sc_id, sc_sec, &text, 10).await) } else { None } };
-        let jam_f = async { if has_jam { jamendo::search(id, &p).await } else { Ok(vec![]) } };
-        (tag, qt, futures::join!(yt_f, sc_f, jam_f))
-        });
-    }
-    use futures::StreamExt;
-    let mut results = futures::stream::iter(requests).buffered(3);
-    while let Some((tag, qt, (ytr, scr, jam))) = results.next().await {
-        let mut cand: Vec<Track> = local.iter().filter(|t| t.tags.iter().any(|x| qt.contains(x))).cloned().collect();
-        let strict_lang = seed_lang.as_deref().filter(|l| !l.is_empty() && lang_strict != Some(false));
+        let yt_f = async { if pos == Some(0) && has_yt { Some(yt_genre_tracks(&s, &yt_key, &text, region, &fav).await) } else { None } };
+        let sc_f = async { if ext && has_sc { Some(soundcloud::search(&sc_id, &sc_sec, &text, 10).await) } else { None } };
+        let jam_f = async { if has_jam { jamendo::search(&id, &p).await } else { Ok(vec![]) } };
+        let (ytr, scr, jam) = futures::join!(yt_f, sc_f, jam_f);
         match ytr {
-            Some(Ok(v)) => cand.extend(v),
+            Some(Ok(mut v)) => { for t in &mut v { if t.tags.is_empty() { t.tags = qt.clone(); } } cand.extend(v); }
             Some(Err(x)) => { if !out_info.errors.contains(&x) { out_info.errors.push(x); } }
             None => {}
         }
         match scr {
-            Some(Ok(v)) => cand.extend(v),
+            Some(Ok(mut v)) => { for t in &mut v { if t.tags.is_empty() { t.tags = qt.clone(); } } cand.extend(v); }
             Some(Err(x)) => out_info.errors.push(format!("SoundCloud: {x}")),
             None => {}
         }
         // строгий язык: если выбран язык, чужих треков в «Эхо» нет в любом источнике
-        if let Some(l) = strict_lang { silo_core::langfilter::retain(&mut cand, l); }
-        for t in &mut cand { if t.tags.is_empty() { t.tags = qt.clone(); } }
+        let strict_lang = seed_lang.clone().filter(|l| !l.is_empty() && lang_strict != Some(false));
+        if let Some(l) = &strict_lang { silo_core::langfilter::retain(&mut cand, l); }
         match jam {
             Ok(mut v) => {
-                if let Some(l) = strict_lang { silo_core::langfilter::retain(&mut v, l); }
+                if let Some(l) = &strict_lang { silo_core::langfilter::retain(&mut v, l); }
                 v.extend(cand);
                 // мягкая подстройка порядка под привычную для человека «топовость» внутри жанра
                 let qs: HashMap<String, Option<f64>> = {
@@ -854,7 +835,7 @@ pub async fn echo_mix(
         return Err(if has_jam || has_yt || has_sc {
             last_err.unwrap_or_else(|| "не удалось получить подборку".into())
         } else {
-            "Для «Эха» включите библиотеку yt-dlp или добавьте ключ музыкального сервиса в настройках.".into()
+            "Для «Эхо» нужен хотя бы один ключ (Jamendo, YouTube или SoundCloud): Настройки → Ключи сервисов".into()
         });
     }
     // версии одного трека (клип, lyrics, Topic) считаются повтором: ключи недавно игравших (до 1000 последних)
@@ -863,7 +844,7 @@ pub async fn echo_mix(
     // шире: не больше двух треков одного исполнителя за подборку
     youtube::cap_artist(&mut out_info.tracks, 2);
     drop_banned(&s, &mut out_info.tracks);
-    if out_info.tracks.is_empty() && dlp.is_none() && has_yt && yt_blocked() {
+    if out_info.tracks.is_empty() && yt_blocked() {
         return Err("Поиски YouTube на сегодня кончились, поэтому волна не может найти твои жанры и исполнителей. Соберётся после 11:00 по Москве, а уже найденное запоминается на месяц.".into());
     }
     Ok(out_info)
@@ -986,7 +967,7 @@ pub mod ytw {
         tokio::task::spawn_blocking(move || crate::ytdlp::json(&exe, &args)).await.map_err(|e| silo_core::Error::Msg(e.to_string()))?.map_err(silo_core::Error::Msg)
     }
     pub async fn search(key: &str, q: &str, limit: u32) -> Result<Vec<Track>> {
-        match dlp() { Some(exe) => Ok(crate::ytdlp::tracks_of(&run(exe, vec!["--flat-playlist".into(), "-J".into(), "--playlist-end".into(), limit.to_string(), crate::ytdlp::song_search_url(q)]).await?)), None => youtube::search(key, q, limit).await }
+        match dlp() { Some(exe) => Ok(crate::ytdlp::tracks_of(&run(exe, vec!["--flat-playlist".into(), "-J".into(), format!("ytsearch{limit}:{q}")]).await?)), None => youtube::search(key, q, limit).await }
     }
     pub async fn keep_music(key: &str, v: Vec<Track>) -> Result<Vec<Track>> {
         // без API: музыка — то, что по длине похоже на трек
