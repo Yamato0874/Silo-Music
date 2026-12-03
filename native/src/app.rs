@@ -203,6 +203,7 @@ pub struct SiloApp {
     /// повторы yt-dlp для трека (бот-проверка и сбои): сколько уже было, когда повторить, какие треки берём другим клиентом YouTube
     yt_retry: HashMap<String, u8>,
     yt_retry_at: Option<(String, f64)>,
+    yt_failed: Option<u64>,
     yt_alt: HashMap<String, u8>,
 }
 
@@ -225,7 +226,7 @@ impl SiloApp {
         let cache = crate::cache::Cache::new(&local.join("cache"));
         let enh = crate::enhance::Enhancer::new(local.join("ai"), rt.clone(), ctx.clone());
         let mut app = SiloApp {
-            cache, enh, prefetch_at: 0.0, youtube_prefetch_cancel: None, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_alt: HashMap::new(),
+            cache, enh, prefetch_at: 0.0, youtube_prefetch_cancel: None, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_failed: None, yt_alt: HashMap::new(),
             imgs: Images::new(rt.clone()),
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
@@ -381,11 +382,25 @@ impl SiloApp {
         }
     }
     pub fn toggle(&mut self) {
+        if self.retry_failed_ytdlp() { return; }
         match self.route {
             Route::Embed => if self.embed_pending.is_some() { self.open_pending_embed(true); } else { let pl = self.ps.playing; if let Some(e) = self.embed.as_mut() { if pl { e.pause() } else { e.play() } } },
             Route::Engine => { self.eng.toggle(); if let Some(v) = &self.video { v.set_playing(self.eng.playing()); } }
             _ => { if self.cur().is_some() && self.route == Route::None { self.cur_key.clear(); } }
         }
+    }
+    pub fn can_retry_ytdlp(&self) -> bool {
+        self.yt_failed == Some(self.token) && self.route == Route::None && !self.cur_key.is_empty()
+    }
+    pub fn retry_failed_ytdlp(&mut self) -> bool {
+        if !self.can_retry_ytdlp() { return false; }
+        self.yt_failed = None;
+        self.cur_key.clear();
+        self.ctx.request_repaint();
+        true
+    }
+    pub fn is_retrying_ytdlp(&self) -> bool {
+        self.route == Route::None && self.yt_retry_at.is_some()
     }
     pub fn set_playing(&mut self, p: bool) {
         match self.route { Route::Embed => if p && self.embed_pending.is_some() { self.open_pending_embed(true); } else if let Some(e) = self.embed.as_mut() { if p { e.play() } else { e.pause() } }, Route::Engine => self.eng.set_playing(p), Route::None if p && self.cur().is_some() => self.cur_key.clear(), _ => {} }
@@ -702,6 +717,7 @@ impl SiloApp {
                         } else {
                             self.yt_retry.remove(&c.id);
                             self.yt_alt.remove(&c.id);
+                            self.yt_failed = Some(t);
                             self.toast(format!("{}: {m}", self.t("ytDlpFail")), ToastKind::Error);
                         }
                     } else {
@@ -806,6 +822,7 @@ impl SiloApp {
     }
 
     fn start_current(&mut self) {
+        self.yt_failed = None;
         if let Some(cancel) = self.youtube_prefetch_cancel.take() { cancel.store(true, Relaxed); }
         let Some(tr) = self.cur().cloned() else {
             self.eng.stop(); self.close_embed(); self.route = Route::None; return;

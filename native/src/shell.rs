@@ -301,19 +301,43 @@ impl SiloApp {
         // большая круглая кнопка
         let pr = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(40.0));
         let presp = ui.interact(pr, ui.id().with("playbtn"), Sense::click());
-        let hov = ui.ctx().animate_bool(presp.id, presp.hovered());
-        ui.painter().circle_filled(pr.center(), 20.0 + hov * 1.5, pal.acc);
+        if mini {
+            let hov = ui.ctx().animate_bool(presp.id, presp.hovered());
+            ui.painter().circle_filled(pr.center(), 20.0 + hov * 1.5, pal.acc);
+        } else {
+            let amount = if presp.is_pointer_button_down_on() { 0.22 } else if presp.hovered() { 0.13 } else { 0.0 };
+            ui.painter().circle_filled(pr.center(), 20.0, mix(pal.acc, pal.on_acc, amount));
+            if presp.has_focus() { ui.painter().circle_stroke(pr.center(), 17.0, Stroke::new(1.0, pal.on_acc)); }
+        }
+        let failed = !mini && self.can_retry_ytdlp();
+        let retrying = !mini && self.is_retrying_ytdlp();
+        let loading = !mini && self.route == Route::Engine && ps.playing && !ps.started;
         let busy = self.route == Route::Waiting
             || (self.route == Route::Embed && self.embed.as_ref().is_some_and(|e| !e.st.lock().unwrap().ready) && cur.is_some())
-            || (!mini && self.route == Route::Engine && ps.playing && !ps.started);
-        if busy { paint_spinner(ui, &pal, pr.shrink(8.0)); } else { paint_icon(ui.painter(), pr.shrink(10.0), if ps.playing { "pause" } else { "play" }, pal.on_acc, true); }
-        if presp.on_hover_text(self.t(if ps.playing { "pause" } else { "play" })).clicked() { self.toggle(); }
+            || retrying || loading;
+        if busy { paint_spinner(ui, &pal, pr.shrink(8.0)); } else { paint_icon(ui.painter(), pr.shrink(10.0), if failed { "refresh" } else if ps.playing { "pause" } else { "play" }, pal.on_acc, true); }
+        let play_label = self.t(if failed { "ytDlpRetry" } else if retrying { "ytDlpRetrying" } else if ps.playing { "pause" } else { "play" });
+        if !mini { presp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !retrying, play_label)); }
+        if presp.on_hover_text(play_label).clicked() && !retrying { self.toggle(); }
         if cbtn(ui, cx + bw * 1.15, "next", 34.0, false, self.t("next")).clicked() { self.skip(1); }
         let rep = self.prefs.repeat.clone();
         if cbtn(ui, cx + bw * 2.3, if rep == "one" { "repeatOne" } else { "repeat" }, 30.0, rep != "off", &format!("{} (R)", self.t("repeat"))).clicked() {
             self.prefs.repeat = match rep.as_str() { "off" => "all", "all" => "one", _ => "off" }.into();
         }
         if mini { return; }
+        if failed {
+            let rect = Rect::from_min_max(Pos2::new(center.left(), center.top() + 46.0), center.max);
+            let mut action = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)));
+            if btn_sm(&mut action, &pal, V::Solid, Some("refresh"), self.t("ytDlpRetry"), false).on_hover_text(self.t("ytDlpFail")).clicked() {
+                self.retry_failed_ytdlp();
+            }
+            return;
+        }
+        if loading || retrying {
+            ui.painter().text(Pos2::new(cx, center.top() + 60.0), Align2::CENTER_CENTER,
+                self.t(if retrying { "ytDlpRetrying" } else { "playbackLoading" }), FontId::proportional(12.0), pal.mut_);
+            return;
+        }
         // полоса перемотки: между тиками бегунок движется сам, перетаскивание не дёргает плеер до отпускания
         let by = center.top() + 60.0;
         let tw = 44.0;

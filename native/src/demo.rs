@@ -101,8 +101,14 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
         2 if test_failure => {
             if app.pos != 0 { log(app, "ERROR: skipped the failed track"); std::process::exit(3); }
             if app.toasts.iter().any(|toast| toast.text.contains("fixture: media unavailable")) {
+                if app.route_name() != "none" || app.ps.playing || !app.can_retry_ytdlp() {
+                    log(app, "ERROR: retry was not available after the failure");
+                    std::process::exit(4);
+                }
                 log(app, "media error displayed; original track retained");
-                std::process::exit(if app.route_name() == "none" && !app.ps.playing { 0 } else { 4 });
+                app.retry_failed_ytdlp();
+                app.bench_step = 7;
+                app.selftest_at = t;
             }
             if t - app.selftest_at > 12.0 { log(app, "ERROR: playback failure was not displayed"); std::process::exit(5); }
         }
@@ -113,6 +119,14 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
         4 if t - app.selftest_at > 7.0 => { log(app, "after download"); app.seek(2.0); app.bench_step = 5; app.selftest_at = t; }
         5 if t - app.selftest_at > 2.0 => { log(app, "after seek back to 2s"); app.toggle(); app.bench_step = 6; app.selftest_at = t; }
         6 if t - app.selftest_at > 1.5 => { log(app, "paused"); std::process::exit(0); }
+        7 if test_failure => {
+            if app.pos != 0 || app.queue.len() != 2 { log(app, "ERROR: retry changed the queue"); std::process::exit(7); }
+            if app.can_retry_ytdlp() && app.token == 6 {
+                log(app, "manual retry restarted all attempts for the same track");
+                std::process::exit(0);
+            }
+            if t - app.selftest_at > 12.0 { log(app, "ERROR: manual retry did not finish"); std::process::exit(8); }
+        }
         _ => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
