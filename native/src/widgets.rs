@@ -47,16 +47,17 @@ pub fn btn_off(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, ena
 #[allow(clippy::too_many_arguments)]
 pub fn btn_sized(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, active: bool, h: f32, enabled: bool) -> Response {
     let font = FontId::proportional(if h < 30.0 { 13.0 } else { 14.0 });
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, pal.fg);
     let isz = if h < 30.0 { 15.0 } else { 17.0 };
     let pad = if v == V::Chip { 12.0 } else { 14.0 };
     let gap = if icon.is_some() && !text.is_empty() { 8.0 } else { 0.0 };
-    let w = if v == V::Nav { ui.available_width() } else { pad * 2.0 + galley.size().x + icon.map_or(0.0, |_| isz) + gap };
+    let w = if v == V::Nav { ui.available_width() } else {
+        pad * 2.0 + ui.painter().layout_no_wrap(text.to_string(), font, pal.fg).size().x + icon.map_or(0.0, |_| isz) + gap
+    };
     let w = if text.is_empty() { h } else { w };
     let (rect, mut r) = ui.allocate_exact_size(Vec2::new(w, h), if enabled { Sense::click() } else { Sense::hover() });
     let hov = enabled && r.hovered();
     let down = enabled && r.is_pointer_button_down_on();
-    let t = ui.ctx().animate_bool(r.id.with("h"), hov);
+    let t = if v == V::Nav { if hov { 1.0 } else { 0.0 } } else { ui.ctx().animate_bool(r.id.with("h"), hov) };
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let rad = CornerRadius::same(if v == V::Chip { (h / 2.0) as u8 } else { 8 });

@@ -777,7 +777,7 @@ pub async fn echo_mix(
         let ext = pos.map_or(false, |i| i < 2);
         // разнообразие: примерно в половине запросов к жанру добавляется язык или регион (чтобы волна не крутила одно и то же)
         const FLAVOR: [&str; 14] = ["russian", "english", "spanish", "french", "german", "japanese", "korean", "italian", "portuguese", "turkish", "arabic", "hindi", "polish", "swedish"];
-        let flavor = if explore && rng.f() < 0.6 || rng.f() < 0.35 { FLAVOR[rng.below(FLAVOR.len())] } else { "" };
+        let flavor = if seed_lang.as_deref() == Some("ru") { "russian" } else if explore && rng.f() < 0.6 || rng.f() < 0.35 { FLAVOR[rng.below(FLAVOR.len())] } else { "" };
         let text = format!("{} {} music", qt.first().cloned().unwrap_or_else(|| tag.clone()), flavor).replace("  ", " ");
         // YouTube дорогой (100 ед. за поиск): только один жанр за подборку, результаты кэшируются на 3 суток;
         // при исчерпанной квоте тихо пропускаем (сообщение один раз)
@@ -806,22 +806,23 @@ pub async fn echo_mix(
     let mut results = futures::stream::iter(requests).buffered(3);
     while let Some((tag, qt, (ytr, scr, jam))) = results.next().await {
         let mut cand: Vec<Track> = local.iter().filter(|t| t.tags.iter().any(|x| qt.contains(x))).cloned().collect();
+        let strict_lang = seed_lang.as_deref().filter(|l| !l.is_empty() && lang_strict != Some(false));
         match ytr {
-            Some(Ok(mut v)) => { for t in &mut v { if t.tags.is_empty() { t.tags = qt.clone(); } } cand.extend(v); }
+            Some(Ok(v)) => cand.extend(v),
             Some(Err(x)) => { if !out_info.errors.contains(&x) { out_info.errors.push(x); } }
             None => {}
         }
         match scr {
-            Some(Ok(mut v)) => { for t in &mut v { if t.tags.is_empty() { t.tags = qt.clone(); } } cand.extend(v); }
+            Some(Ok(v)) => cand.extend(v),
             Some(Err(x)) => out_info.errors.push(format!("SoundCloud: {x}")),
             None => {}
         }
         // строгий язык: если выбран язык, чужих треков в «Эхо» нет в любом источнике
-        let strict_lang = seed_lang.clone().filter(|l| !l.is_empty() && lang_strict != Some(false));
-        if let Some(l) = &strict_lang { silo_core::langfilter::retain(&mut cand, l); }
+        if let Some(l) = strict_lang { silo_core::langfilter::retain(&mut cand, l); }
+        for t in &mut cand { if t.tags.is_empty() { t.tags = qt.clone(); } }
         match jam {
             Ok(mut v) => {
-                if let Some(l) = &strict_lang { silo_core::langfilter::retain(&mut v, l); }
+                if let Some(l) = strict_lang { silo_core::langfilter::retain(&mut v, l); }
                 v.extend(cand);
                 // мягкая подстройка порядка под привычную для человека «топовость» внутри жанра
                 let qs: HashMap<String, Option<f64>> = {
