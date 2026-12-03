@@ -714,7 +714,8 @@ pub async fn echo_mix(
     let yt_key = setting(&s, "youtube_api_key")?;
     let (sc_id, sc_sec) = (setting(&s, "soundcloud_client_id")?, setting(&s, "soundcloud_client_secret")?);
     let has_jam = !id.trim().is_empty();
-    let has_yt = !yt_key.trim().is_empty();
+    let dlp = ytdlp_mode().filter(|exe| !exe.is_empty());
+    let has_yt = dlp.is_some() || !yt_key.trim().is_empty();
     let has_sc = !sc_id.trim().is_empty() && !sc_sec.trim().is_empty();
     let mut out_info = EchoOut::default();
     if !has_jam { out_info.missing.push("jamendo".into()); }
@@ -789,7 +790,18 @@ pub async fn echo_mix(
         // при исчерпанной квоте тихо пропускаем (сообщение один раз)
         // источники опрашиваются параллельно: подборка собирается быстрее
         let region = match seed_lang.as_deref() { Some("en") => "US", Some("de") => "DE", Some("fr") => "FR", Some("es") => "ES", _ => "RU" };
-        let yt_f = async { if pos == Some(0) && has_yt { Some(yt_genre_tracks(&s, &yt_key, &text, region, &fav).await) } else { None } };
+        let yt_f = async {
+            if pos != Some(0) || !has_yt { return None; }
+            Some(if let Some(exe) = &dlp {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                search_with_ytdlp(s, exe.clone(), &text, cancel).await.map(|mut tracks| {
+                    tracks.retain(|t| t.duration == 0 || (60..=720).contains(&t.duration));
+                    tracks
+                })
+            } else {
+                yt_genre_tracks(s, &yt_key, &text, region, &fav).await
+            })
+        };
         let sc_f = async { if ext && has_sc { Some(soundcloud::search(&sc_id, &sc_sec, &text, 10).await) } else { None } };
         let jam_f = async { if has_jam { jamendo::search(&id, &p).await } else { Ok(vec![]) } };
         let (ytr, scr, jam) = futures::join!(yt_f, sc_f, jam_f);
@@ -840,7 +852,7 @@ pub async fn echo_mix(
         return Err(if has_jam || has_yt || has_sc {
             last_err.unwrap_or_else(|| "не удалось получить подборку".into())
         } else {
-            "Для «Эхо» нужен хотя бы один ключ (Jamendo, YouTube или SoundCloud): Настройки → Ключи сервисов".into()
+            "Для «Эха» включите библиотеку yt-dlp или добавьте ключ музыкального сервиса в настройках.".into()
         });
     }
     // версии одного трека (клип, lyrics, Topic) считаются повтором: ключи недавно игравших (до 1000 последних)
@@ -849,7 +861,7 @@ pub async fn echo_mix(
     // шире: не больше двух треков одного исполнителя за подборку
     youtube::cap_artist(&mut out_info.tracks, 2);
     drop_banned(&s, &mut out_info.tracks);
-    if out_info.tracks.is_empty() && yt_blocked() {
+    if out_info.tracks.is_empty() && dlp.is_none() && has_yt && yt_blocked() {
         return Err("Поиски YouTube на сегодня кончились, поэтому волна не может найти твои жанры и исполнителей. Соберётся после 11:00 по Москве, а уже найденное запоминается на месяц.".into());
     }
     Ok(out_info)

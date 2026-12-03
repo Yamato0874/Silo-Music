@@ -627,7 +627,7 @@ impl SiloApp {
         let mut keep: HashSet<String> = ahead.iter().map(|t| crate::cache::key(&t.id)).collect();
         if let Some(c) = self.cur() { keep.insert(crate::cache::key(&c.id)); }
         for t in &ahead { self.ensure_cached(t, now); }
-        if self.prefs.upscale == 2 && self.enh.ready() {
+        if self.prefs.upscale == 2 && self.enh.ready() && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed) {
             let jobs: Vec<crate::enhance::EJob> = ahead.iter().filter_map(|t| {
                 let k = crate::cache::key(&t.id);
                 Some(crate::enhance::EJob { orig: self.orig_file(t)?, out: self.cache.enhanced_path(&k), key: k, secs: t.duration as f64 })
@@ -939,7 +939,8 @@ impl SiloApp {
     }
     /// Клип YouTube в режиме без плеера (yt-dlp + Media Foundation), только когда он нужен на экране.
     fn sync_video(&mut self) {
-        let want = self.stage && self.route == Route::Engine && self.prefs.ytdlp_video && self.cur().is_some_and(|c| c.source == "youtube");
+        let want = self.stage && self.route == Route::Engine && self.prefs.ytdlp_video && self.cur().is_some_and(|c| c.source == "youtube")
+            && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed);
         if !want { if self.video.is_some() { self.video = None; } return; }
         if self.video.is_some() { return; }
         let (Some(exe), Some(c)) = (self.ytdlp_exe(), self.cur().cloned()) else { return };
