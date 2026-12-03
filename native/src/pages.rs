@@ -169,8 +169,8 @@ impl SiloApp {
         if shown.is_empty() { empty(ui, &pal, "search", crate::i18n::tr("noResults", en), &format!("«{filter}»"), |_| {}); return; }
         let cur_id = self.cur().map(|c| c.id.clone()).unwrap_or_default();
         let playing = self.ps.playing;
-        let ratings = self.ratings.clone();
-        let pls = self.playlists.clone();
+        let ratings = &self.ratings;
+        let pls = &self.playlists;
         let w = ui.available_width();
         let mut act: Option<Act> = None;
         let mut rate: Option<(Track, i32)> = None;
@@ -203,7 +203,8 @@ impl SiloApp {
             }
             x += 52.0;
             let acts_w = if hov { 4.0 * 30.0 + 8.0 } else { 0.0 };
-            let tw = (rect.right() - x - 64.0 - acts_w).max(60.0);
+            let reserved = if w >= 460.0 { 4.0 * 30.0 + 8.0 } else { acts_w };
+            let tw = (rect.right() - x - 64.0 - reserved).max(60.0);
             let dim = r == -2;
             paint_trunc(ui, Pos2::new(x, rect.top() + 9.0), &t.name, bold(14.0), if dim { pal.mut_ } else if active { pal.acc } else { pal.fg }, tw, Align2::LEFT_TOP);
             // бейдж источника и исполнитель
@@ -232,7 +233,7 @@ impl SiloApp {
                 paint_icon(&p, Rect::from_center_size(Pos2::new(rect.right() - 74.0, rect.center().y), Vec2::splat(15.0)), ic, if r > 0 { pal.acc } else { pal.danger() }, r > 0);
             }
             resp.context_menu(|ui| { if let Some(a) = track_menu(ui, &pal, en, t, r, &pls, pl) { act = Some(a); } });
-            if resp.clicked() && act.is_none() && rate.is_none() { act = Some(Act::Play(Arc::new(tracks.to_vec()), i)); }
+            if resp.clicked() && act.is_none() && rate.is_none() { act = Some(Act::Play(tracks.clone(), i)); }
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         }
         if shown.len() > limit {
@@ -640,10 +641,22 @@ impl SiloApp {
         }
         let exe = self.ytdlp_exe();
         let online = self.online;
+        let db_app = b.clone();
+        let local_query = q.clone();
         self.spawn(async move {
-            let mut out: Vec<Track> = be::db(&b).search_downloads(&q).unwrap_or_default();
-            let mut errs = vec![];
-            if online && !q.is_empty() {
+            let mut local = be::db(&db_app).search_downloads(&local_query).unwrap_or_default();
+            be::drop_banned(&db_app, &mut local);
+            local
+        }, move |a, local| {
+            if !a.pages.search.is_pending(my) { return; }
+            if !online || q.is_empty() {
+                a.search_done(my, Ok((local, vec![])));
+                return;
+            }
+            if !local.is_empty() { a.pages.res = Some(Arc::new(local.clone())); }
+            a.spawn(async move {
+                let mut out = local;
+                let mut errs = vec![];
                 let yt: Result<Vec<Track>, String> = if let Some(exe) = exe {
                     be::search_with_ytdlp(&b, exe, &q, cancel).await
                 } else {
@@ -655,11 +668,14 @@ impl SiloApp {
                         }
                     }
                 };
-                match yt { Ok(v) => out.extend(v), Err(e) => errs.push(e) }
-            }
-            be::drop_banned(&b, &mut out);
-            Ok::<_, String>((out, errs))
-        }, move |a, r| a.search_done(my, r));
+                match yt { Ok(v) => {
+                    let mut known: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+                    out.extend(v.into_iter().filter(|t| known.insert(t.id.clone())));
+                }, Err(e) => errs.push(e) }
+                be::drop_banned(&b, &mut out);
+                Ok::<_, String>((out, errs))
+            }, move |a, r| a.search_done(my, r));
+        });
     }
     fn search_done(&mut self, my: u64, r: Result<(Vec<Track>, Vec<String>), String>) {
         if !self.pages.search.finish(my) { return; }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
-use crate::theme::{mix, paint_icon, Pal};
+use crate::theme::{bold, mix, paint_icon, Pal};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum V { Ghost, Solid, Primary, Chip, Danger, Nav }
@@ -46,12 +46,13 @@ pub fn btn_off(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, ena
 
 #[allow(clippy::too_many_arguments)]
 pub fn btn_sized(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, active: bool, h: f32, enabled: bool) -> Response {
-    let font = FontId::proportional(if h < 30.0 { 13.0 } else { 14.0 });
+    let size = if h < 30.0 { 13.0 } else { 14.0 };
+    let font = if v == V::Primary || (v == V::Nav && active) { bold(size) } else { FontId::proportional(size) };
     let isz = if h < 30.0 { 15.0 } else { 17.0 };
     let pad = if v == V::Chip { 12.0 } else { 14.0 };
     let gap = if icon.is_some() && !text.is_empty() { 8.0 } else { 0.0 };
     let w = if v == V::Nav { ui.available_width() } else {
-        pad * 2.0 + ui.painter().layout_no_wrap(text.to_string(), font, pal.fg).size().x + icon.map_or(0.0, |_| isz) + gap
+        pad * 2.0 + ui.painter().layout_no_wrap(text.to_string(), font.clone(), pal.fg).size().x + icon.map_or(0.0, |_| isz) + gap
     };
     let w = if text.is_empty() { h } else { w };
     let (rect, mut r) = ui.allocate_exact_size(Vec2::new(w, h), if enabled { Sense::click() } else { Sense::hover() });
@@ -86,7 +87,7 @@ pub fn btn_sized(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, a
             x += isz + gap;
         }
         if !text.is_empty() {
-            let g = p.layout_no_wrap(text.to_string(), FontId::proportional(if h < 30.0 { 13.0 } else { 14.0 }), fg);
+            let g = p.layout_no_wrap(text.to_string(), font, fg);
             p.galley(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, fg);
         }
     }

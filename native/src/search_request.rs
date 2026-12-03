@@ -32,6 +32,10 @@ impl SearchRequest {
         generation == self.generation && self.pending.take().is_some()
     }
 
+    pub fn is_pending(&self, generation: u64) -> bool {
+        generation == self.generation && self.busy()
+    }
+
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -40,6 +44,17 @@ impl SearchRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_current_pending_query_can_publish_partial_results() {
+        let mut search = SearchRequest::default();
+        let (old, _) = search.begin(Some("old"), false).unwrap();
+        let (current, _) = search.begin(Some("new"), false).unwrap();
+        assert!(!search.is_pending(old));
+        assert!(search.is_pending(current));
+        assert!(search.finish(current));
+        assert!(!search.is_pending(current));
+    }
 
     #[test]
     fn manual_submit_reuses_pending_auto_search() {
