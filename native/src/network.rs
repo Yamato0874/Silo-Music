@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::{Arc, atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed}};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, task::{JoinHandle, JoinSet}};
 
@@ -11,25 +11,39 @@ pub fn proxy() -> Option<String> {
 }
 
 #[derive(Default)]
-pub struct Network { task: Option<JoinHandle<()>> }
+pub struct Network {
+    task: Option<JoinHandle<()>>,
+    port: u16,
+    profile: Arc<AtomicUsize>,
+    enabled: bool,
+}
 
 impl Network {
-    pub fn running(&self) -> bool { self.task.as_ref().is_some_and(|task| !task.is_finished()) }
+    pub fn running(&self) -> bool { self.enabled && self.task.as_ref().is_some_and(|task| !task.is_finished()) }
     pub fn start(&mut self, rt: &tokio::runtime::Handle, profile: usize) -> Result<(), String> {
-        self.stop();
-        let _guard = rt.enter();
-        let (listener, port) = bind().map_err(|error| error.to_string())?;
-        self.task = Some(rt.spawn(serve(listener, profile)));
-        PORT.store(port, Relaxed);
+        self.profile.store(profile, Relaxed);
+        if self.task.as_ref().is_none_or(|task| task.is_finished()) {
+            let _guard = rt.enter();
+            let (listener, port) = bind().map_err(|error| error.to_string())?;
+            self.task = Some(rt.spawn(serve(listener, self.profile.clone())));
+            self.port = port;
+        }
+        PORT.store(self.port, Relaxed);
+        self.enabled = true;
         Ok(())
     }
     pub fn stop(&mut self) {
+        self.enabled = false;
         PORT.store(0, Relaxed);
-        if let Some(task) = self.task.take() { task.abort(); }
     }
 }
 
-impl Drop for Network { fn drop(&mut self) { self.stop(); } }
+impl Drop for Network {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(task) = self.task.take() { task.abort(); }
+    }
+}
 
 fn bind() -> std::io::Result<(TcpListener, u16)> {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -41,7 +55,7 @@ fn bind() -> std::io::Result<(TcpListener, u16)> {
 pub async fn select_profile() -> Option<usize> {
     for profile in 0..PROFILES.len() {
         let (listener, port) = bind().ok()?;
-        let task = tokio::spawn(serve(listener, profile));
+        let task = tokio::spawn(serve(listener, Arc::new(AtomicUsize::new(profile))));
         let result = async {
             let client = reqwest::Client::builder()
                 .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?)
@@ -55,12 +69,12 @@ pub async fn select_profile() -> Option<usize> {
     None
 }
 
-async fn serve(listener: TcpListener, profile: usize) {
+async fn serve(listener: TcpListener, profile: Arc<AtomicUsize>) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             result = listener.accept(), if connections.len() < 32 => match result {
-                Ok((stream, _)) => { connections.spawn(serve_client(stream, profile)); }
+                Ok((stream, _)) => { connections.spawn(serve_client(stream, profile.load(Relaxed))); }
                 Err(_) => break,
             },
             _ = connections.join_next(), if !connections.is_empty() => {}
@@ -111,6 +125,18 @@ async fn serve_client(mut client: TcpStream, profile: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn toggle_keeps_the_port_open_for_existing_ytdlp_processes() {
+        let mut network = Network::default();
+        let rt = tokio::runtime::Handle::current();
+        network.start(&rt, 0).unwrap();
+        let port = network.port;
+        network.stop();
+        assert!(proxy().is_none());
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+        network.start(&rt, 5).unwrap();
+        assert_eq!(network.port, port);
+    }
     #[test]
     fn restricts_connect_to_youtube_tls() {
         assert_eq!(target("CONNECT Video.Googlevideo.com:443 HTTP/1.1"), Some("Video.Googlevideo.com:443"));
