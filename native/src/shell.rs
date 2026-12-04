@@ -10,6 +10,15 @@ use crate::widgets::*;
 const FOOT_H: f32 = 84.0;
 
 impl eframe::App for SiloApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.network.stop();
+        self.save_session();
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        crate::demo::hover_test_input(input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // команды трея, глобальных клавиш и плашки Windows
         while let Ok(c) = self.plat.rx.try_recv() {
@@ -119,7 +128,7 @@ impl SiloApp {
             let now = self.cur().map(|c| format!("{} · {}", c.name, c.artist)).unwrap_or_default();
             paint_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(12.0, 10.0), Vec2::splat(15.0)), "echo", pal.acc, false);
             ui.painter().text(r.min + Vec2::new(34.0, r.height() / 2.0), Align2::LEFT_CENTER, "Silo", bold(13.0), pal.fg);
-            if !now.is_empty() { paint_trunc(ui, r.min + Vec2::new(72.0, r.height() / 2.0 - 8.0), &now, FontId::proportional(12.5), pal.mut_, (r.width() - 260.0).max(50.0), Align2::LEFT_TOP); }
+            if !now.is_empty() { paint_trunc(ui, r.min + Vec2::new(72.0, r.height() / 2.0 - 8.0), &now, FontId::proportional(12.5), pal.mut_, (r.width() - 365.0).max(50.0), Align2::LEFT_TOP); }
         }
         let bw = if self.mini { 34.0 } else { 46.0 };
         // статус нейросети «Средний»: что сейчас делается
@@ -132,7 +141,13 @@ impl SiloApp {
                 Install::Ready if self.prefs.upscale == 2 && (run.is_some() || q > 0) => Some(format!("{}: {}", if self.en() { "Enhancing next tracks" } else { "Улучшаю следующие треки" }, q + usize::from(run.is_some()))),
                 _ => None,
             };
-            if let Some(m) = msg { paint_trunc(ui, Pos2::new(r.right() - bw * 3.0 - 12.0, r.center().y), &m, FontId::proportional(12.0), pal.acc, (r.width() - 420.0).max(60.0), Align2::RIGHT_CENTER); }
+            if let Some(m) = msg { paint_trunc(ui, Pos2::new(r.right() - bw * 3.0 - 120.0, r.center().y), &m, FontId::proportional(12.0), pal.acc, (r.width() - 530.0).max(60.0), Align2::RIGHT_CENTER); }
+            let button = Rect::from_min_size(Pos2::new(r.right() - bw * 3.0 - 108.0, r.top() + 3.0), Vec2::new(100.0, r.height() - 6.0));
+            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(button));
+            let enabled = self.network.running();
+            if btn_sized(&mut slot, &pal, V::Solid, None, self.t(if enabled { "networkOn" } else { "networkOff" }), enabled, button.height(), true).clicked() {
+                self.toggle_network();
+            }
         }
         let mut x = r.right() - bw;
         for (k, ic) in [(2, "close"), (1, if maxed { "restore" } else { "max" }), (0, "min")] {

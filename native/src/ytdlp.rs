@@ -60,12 +60,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static QUALITY: Mutex<String> = Mutex::new(String::new());
 pub fn set_quality(q: &str) { *QUALITY.lock().unwrap() = q.to_string(); }
 /// Формат для yt-dlp: низкое = 48 кбит/с (HE-AAC), среднее = 128 кбит/с, высокое = самый лучший m4a (256 кбит/с у Premium, иначе 128).
-fn audio_format() -> &'static str {
-    match QUALITY.lock().unwrap().as_str() {
+fn audio_format() -> String {
+    let aac = match QUALITY.lock().unwrap().as_str() {
         "low" => "139[vcodec=none]/bestaudio[ext=m4a][abr<=64]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
         "high" => "141[vcodec=none]/bestaudio[ext=m4a]/140[vcodec=none]/bestaudio[acodec^=mp4a]",
         _ => "bestaudio[ext=m4a]/140[vcodec=none]/bestaudio[acodec^=mp4a]",
-    }
+    };
+    format!("{aac}/bestaudio[ext=webm][acodec=opus]")
 }
 
 /// Где лежит yt-dlp: путь из настроек, рядом с программой, затем PATH.
@@ -119,6 +120,10 @@ fn node_path() -> Option<String> {
 
 /// Штатный набор клиентов yt-dlp используется первым, остальные остаются запасными.
 const CLIENTS: [&str; 3] = ["youtube:player_client=default", "youtube:player_client=web_embedded", "youtube:player_client=mweb"];
+static FIREFOX_SESSION: AtomicBool = AtomicBool::new(false);
+
+pub fn firefox_session() -> bool { FIREFOX_SESSION.load(Relaxed) }
+pub fn set_firefox_session(allowed: bool) { FIREFOX_SESSION.store(allowed, Relaxed); }
 
 /// Папка генератора PO-токенов (bgutil-ytdlp-pot-provider/server), её кладёт установщик рядом с программой.
 fn pot_home() -> Option<PathBuf> {
@@ -130,16 +135,22 @@ fn pot_home() -> Option<PathBuf> {
 /// PO-токены выдаёт локальный сервер bgutil (127.0.0.1:4416), плагин yt-dlp находит его сам.
 fn media(exe: &str, attempt: usize) -> Command {
     let mut c = base(exe);
+    if let Some(proxy) = crate::network::proxy() { c.args(["--proxy", &proxy]); }
     c.args(["--socket-timeout", "8", "--retries", "1", "--extractor-retries", "0", "--extractor-args", CLIENTS[attempt.min(2)]]);
+    if firefox_session() { c.args(["--cookies-from-browser", "firefox"]); }
     c
 }
 
 static POT: Mutex<Option<Child>> = Mutex::new(None);
 /// Запустить генератор PO-токенов (Node.js, сервер bgutil) в фоне, если он установлен и есть Node. Токен живёт часами,
 /// поэтому сервер держим всё время работы программы: так yt-dlp получает токен мгновенно (в режиме скрипта — 14 с на трек).
-pub fn start_pot() {
+pub fn start_pot(rt: &tokio::runtime::Handle) {
     static ONCE: OnceLock<()> = OnceLock::new();
     if ONCE.set(()).is_err() { return; }
+    rt.spawn_blocking(launch_pot);
+}
+
+fn launch_pot() {
     let (Some(node), Some(home)) = (node_path(), pot_home()) else { return };
     let mut c = Command::new(node);
     c.creation_flags(CREATE_NO_WINDOW).current_dir(&home).arg(home.join("build").join("main.js")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -150,18 +161,24 @@ pub fn start_pot() {
 }
 /// Привязать процесс к заданию Windows «закрыть вместе с нами»: при любом выходе Silo (даже при вылете) сервер Node тоже закрывается,
 /// и установщик может перезаписать его файлы.
-fn kill_with_us(ch: &Child) {
+pub(crate) fn kill_with_us(ch: &Child) {
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::*;
-    unsafe {
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() { return; }
+        if job.is_null() { return 0; }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const core::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
-        AssignProcessToJobObject(job, ch.as_raw_handle() as _);
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const core::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) == 0 {
+            CloseHandle(job);
+            return 0;
+        }
         // дескриптор задания не закрываем: он живёт, пока жива программа
-    }
+        job as usize
+    });
+    if job != 0 { unsafe { AssignProcessToJobObject(job as _, ch.as_raw_handle() as _); } }
 }
 /// Остановить генератор при выходе из программы.
 pub fn stop_pot() { if let Some(mut c) = POT.lock().unwrap_or_else(|e| e.into_inner()).take() { kill_tree(c.id()); let _ = c.wait(); } }
@@ -223,20 +240,23 @@ pub fn audio_pipe(exe: &str, vid: &str) -> Result<Child, String> {
     let (vid, attempt) = match vid.split_once("#alt") { Some((v, n)) => (v, n.parse().unwrap_or(1)), None => (vid, 0) };
     let url = format!("https://www.youtube.com/watch?v={vid}");
     let mut c = media(exe, attempt);
-    c.args(["-f", audio_format(), "--no-playlist", "--no-part", "--quiet", "-o", "-", &url])
+    c.args(["-f", &audio_format(), "--no-playlist", "--no-part", "--quiet", "-o", "-", &url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    c.spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))
+    let child = c.spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+    kill_with_us(&child);
+    Ok(child)
 }
 
 /// Скачать звуковую дорожку в файл (для заранее подготовленных треков).
-pub fn audio_file(exe: &str, vid: &str, out: &std::path::Path) -> Result<(), String> {
+pub fn audio_file(exe: &str, vid: &str, out: &std::path::Path) -> Result<&'static str, String> {
     audio_file_with_cancel(exe, vid, out, None)
 }
 
-pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cancel: Option<&AtomicBool>) -> Result<(), String> {
+pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cancel: Option<&AtomicBool>) -> Result<&'static str, String> {
     let url = format!("https://www.youtube.com/watch?v={vid}");
     let cancelled = || cancel.is_some_and(|flag| flag.load(Relaxed));
+    static RUN_UNTIL_DONE: AtomicBool = AtomicBool::new(false);
     // подготовка наперёд идёт по одной: всплески запросов чаще вызывают бот-проверку YouTube
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,16 +271,11 @@ pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cance
             if cancelled() { break; }
         }
         let mut c = media(exe, attempt as usize);
-        c.args(["-f", audio_format(), "--no-playlist", "--no-part", "--force-overwrites", "--quiet", "-o"]).arg(out).arg(&url);
-        let (status, stderr) = if let Some(cancel) = cancel {
-            match prefetch_output(&mut c, cancel) {
-                Ok(Some(output)) => output,
-                Ok(None) => break,
-                Err(e) => { err = e; break; }
-            }
-        } else {
-            let output = c.output().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
-            (output.status, output.stderr)
+        c.args(["-f", &audio_format(), "--no-playlist", "--no-part", "--force-overwrites", "--quiet", "-o"]).arg(out).arg(&url);
+        let (status, stderr) = match prefetch_output(&mut c, cancel.unwrap_or(&RUN_UNTIL_DONE)) {
+            Ok(Some(output)) => output,
+            Ok(None) => break,
+            Err(e) => { err = e; break; }
         };
         if status.success() { ok = true; break; }
         err = last_line(&stderr);
@@ -272,11 +287,22 @@ pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cance
         return Err(if cancelled() { "Подготовка отменена".into() } else { err });
     }
     if std::fs::metadata(out).map(|m| m.len()).unwrap_or(0) < 10_000 { let _ = std::fs::remove_file(out); return Err("yt-dlp: файл пустой".into()); }
-    Ok(())
+    let mut signature = [0; 8];
+    let result = std::fs::File::open(out).and_then(|mut file| file.read_exact(&mut signature)).map_err(|error| error.to_string())
+        .and_then(|()| audio_extension(signature).ok_or_else(|| "yt-dlp вернул неподдерживаемый аудиофайл".to_owned()));
+    if result.is_err() { let _ = std::fs::remove_file(out); }
+    result
+}
+
+pub(crate) fn audio_extension(signature: [u8; 8]) -> Option<&'static str> {
+    if signature.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) { Some("webm") }
+    else if &signature[4..] == b"ftyp" { Some("m4a") }
+    else { None }
 }
 
 fn prefetch_output(cmd: &mut Command, cancel: &AtomicBool) -> Result<Option<(std::process::ExitStatus, Vec<u8>)>, String> {
     let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
+    kill_with_us(&child);
     let stderr = child.stderr.take().map(read_pipe);
     let outcome = loop {
         match child.try_wait() {
@@ -303,9 +329,12 @@ pub fn kill_tree(pid: u32) {
 /// Прямая ссылка на видеодорожку H.264 (без звука, до 720p): её открывает Media Foundation.
 pub fn video_url(exe: &str, vid: &str) -> Result<String, String> {
     let url = format!("https://www.youtube.com/watch?v={vid}");
-    let o = media(exe, 0)
+    let child = media(exe, 0)
         .args(["-f", "bestvideo[vcodec^=avc1][height<=720][ext=mp4]/best[vcodec^=avc1][height<=720]/18", "--no-playlist", "-g", &url])
-        .output()
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| e.to_string())?;
+    kill_with_us(&child);
+    let o = child.wait_with_output()
         .map_err(|e| e.to_string())?;
     if !o.status.success() { return Err(last_line(&o.stderr)); }
     String::from_utf8_lossy(&o.stdout).lines().next().map(|x| x.trim().to_string()).filter(|x| x.starts_with("http")).ok_or_else(|| "yt-dlp не вернул ссылку на видео".into())
@@ -321,7 +350,9 @@ pub fn json(exe: &str, args: &[String]) -> Result<serde_json::Value, String> {
 /// Плоский поиск не извлекает медиа. При новом запросе останавливаем старый процесс.
 pub fn search(exe: &str, q: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<silo_core::model::Track>, String> {
     if cancel.load(Relaxed) { return Err("Поиск отменён".into()); }
-    let mut child = cmd(exe)
+    let mut search = cmd(exe);
+    if let Some(proxy) = crate::network::proxy() { search.args(["--proxy", &proxy]); }
+    let mut child = search
         .args(["--no-warnings", "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0", "--flat-playlist", "-J"])
         .args(["--playlist-end", &n.to_string(), &song_search_url(q)])
         .stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -398,10 +429,27 @@ pub fn song_search_url(q: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn firefox_access_is_explicit_and_updates_future_commands() {
+        let exe = "silo-test-nonexistent-yt-dlp.exe";
+        let has_cookie_option = |command: Command| command.get_args().any(|arg| arg == "--cookies-from-browser");
+        assert!(!has_cookie_option(media(exe, 0)));
+        set_firefox_session(true);
+        let enabled = has_cookie_option(media(exe, 1));
+        set_firefox_session(false);
+        assert!(enabled);
+        assert!(!has_cookie_option(media(exe, 0)));
+    }
+    #[test]
     fn only_explicit_youtube_bot_check_requires_signin() {
         assert!(requires_youtube_signin("ERROR: Sign in to confirm you’re not a bot."));
         assert!(!requires_youtube_signin("Requested format is not available"));
         assert!(!requires_youtube_signin("Sign in to confirm your age"));
+    }
+    #[test]
+    fn identifies_saved_aac_and_opus_containers() {
+        assert_eq!(audio_extension(*b"\0\0\0\x18ftyp"), Some("m4a"));
+        assert_eq!(audio_extension([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]), Some("webm"));
+        assert_eq!(audio_extension(*b"<!doctyp"), None);
     }
     #[test]
     fn cancelled_prefetch_stops_child_promptly() {

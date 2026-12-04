@@ -1476,6 +1476,19 @@ impl SiloApp {
     fn settings_yt(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let en = self.en();
+        h3(ui, &pal, self.t("networkOff"));
+        ui.label(self.t("networkHint"));
+        let old_profile = self.prefs.network_profile.min(6);
+        self.prefs.network_profile = old_profile;
+        egui::ComboBox::from_id_salt("network-profile").selected_text(format!("{} {}", self.t("networkProfile"), old_profile + 1)).show_ui(ui, |ui| {
+            for index in 0..7 {
+                ui.selectable_value(&mut self.prefs.network_profile, index, format!("{} {}", crate::i18n::tr("networkProfile", en), index + 1));
+            }
+        });
+        if old_profile != self.prefs.network_profile {
+            self.prefs.network_profile_checked = true;
+            if self.network.running() { self.network.stop(); self.toggle_network(); }
+        }
         h3(ui, &pal, self.t("ytMode"));
         card(ui, &pal, ui.available_width(), |ui| {
             for (m, k, h) in [("ytdlp", "ytModeDlp", "ytModeDlpHint"), ("embed", "ytModeEmbed", "ytModeEmbedHint")] {
@@ -1511,6 +1524,10 @@ impl SiloApp {
                 }
                 match &self.ytdlp_ok { Some(Ok(s)) => { ui.label(RichText::new(s).color(pal.ok())); } Some(Err(e)) => { ui.label(RichText::new(e).color(pal.danger())); } None => {} }
                 if self.ytdlp_exe().is_some() && btn(ui, &pal, V::Solid, Some("refresh"), crate::i18n::tr("ytDlpUpdate", en), false).clicked() { self.update_ytdlp(); }
+                let connected = crate::ytdlp::firefox_session();
+                if btn(ui, &pal, V::Solid, None, self.t(if connected { "ytDlpFirefoxOff" } else { "ytDlpFirefox" }), connected).clicked() {
+                    if connected { crate::ytdlp::set_firefox_session(false); } else { self.ask_ytdlp_firefox(); }
+                }
                 ui.add_space(6.0);
                 sw(ui, &pal, &mut self.prefs.ytdlp_video, crate::i18n::tr("ytDlpVideo", en), "");
                 sw(ui, &pal, &mut self.prefs.show_errors, if en { "Show error messages (for developers)" } else { "Показывать сообщения об ошибках (для разработчика)" }, if en { "Errors are always written to diag.log in the app data folder" } else { "Ошибки всегда пишутся в diag.log в папке данных приложения" });

@@ -939,17 +939,26 @@ fn finish_download(s: &App, track: Track, path: &std::path::Path) -> R<String> {
     db(s).save_download(&local, &p).map_err(e)?;
     Ok(p)
 }
-/// Скачать звук YouTube-трека через yt-dlp (m4a) в папку загрузок и записать в «Загрузки».
+/// Скачать звук YouTube-трека в исходном аудиоформате и записать в «Загрузки».
 pub async fn download_youtube(s: &App, exe: Option<String>, track: Track, cached: Option<PathBuf>) -> R<String> {
     let vid = track.id.trim_start_matches("youtube:").to_string();
     let path = download_path(s, &track, "m4a")?;
-    let p2 = path.clone();
-    tokio::task::spawn_blocking(move || {
-        let tmp = p2.with_extension("partial.m4a");
-        let copied = cached.is_some_and(|source| std::fs::copy(source, &tmp).is_ok_and(|bytes| bytes >= 10_000));
-        let result = if copied { Ok(()) } else {
+    let path = tokio::task::spawn_blocking(move || {
+        let tmp = path.with_extension("partial.m4a");
+        let copied = cached.and_then(|source| {
+            let ext = match source.extension().and_then(|ext| ext.to_str()) {
+                Some("webm") => "webm",
+                Some("m4a") => "m4a",
+                _ => return None,
+            };
+            std::fs::copy(source, &tmp).is_ok_and(|bytes| bytes >= 10_000).then_some(ext)
+        });
+        let result = if let Some(ext) = copied { Ok(ext) } else {
             exe.ok_or_else(|| "yt-dlp не найден".to_owned()).and_then(|exe| crate::ytdlp::audio_file(&exe, &vid, &tmp))
-        }.and_then(|()| std::fs::rename(&tmp, &p2).map_err(e));
+        }.and_then(|ext| {
+            let destination = path.with_extension(ext);
+            std::fs::rename(&tmp, &destination).map(|()| destination).map_err(e)
+        });
         if result.is_err() { let _ = std::fs::remove_file(tmp); }
         result
     }).await.map_err(e)??;

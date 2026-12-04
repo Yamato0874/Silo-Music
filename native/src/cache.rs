@@ -72,6 +72,18 @@ impl Cache {
         match path { Some(p) => { s.files.insert(key.to_string(), p); s.retry_at.remove(key); } None => { s.retry_at.insert(key.to_string(), now + 60.0); } }
     }
     pub fn cancel(&self, key: &str) { self.st.lock().unwrap().inflight.remove(key); }
+
+    pub fn save_completed_audio(&self, key: &str, extension: &str, bytes: &[u8]) {
+        {
+            let mut state = self.st.lock().unwrap();
+            if state.files.get(key).is_some_and(|path| path.is_file()) || !state.inflight.insert(key.to_owned()) { return; }
+        }
+        let target = self.path_for(key, extension);
+        let partial = self.tmp_for(key, extension);
+        let saved = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, &target)).is_ok();
+        if saved { self.finish(key, Some(target), 0.0); }
+        else { let _ = std::fs::remove_file(partial); self.cancel(key); }
+    }
     pub fn path_for(&self, key: &str, ext: &str) -> PathBuf { self.dir.join(format!("{key}.{ext}")) }
     pub fn tmp_for(&self, key: &str, ext: &str) -> PathBuf { self.dir.join(format!("{key}.dl.{ext}")) }
 

@@ -1,5 +1,5 @@
 //! Silo Player — нативная версия: интерфейс на egui поверх общего ядра silo-core, без веб-движка для интерфейса.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), not(feature = "dev-console")), windows_subsystem = "windows")]
 
 mod app;
 mod audio;
@@ -11,6 +11,7 @@ mod demo;
 mod embed;
 mod i18n;
 mod import;
+mod network;
 mod pages;
 mod platform;
 mod search_request;

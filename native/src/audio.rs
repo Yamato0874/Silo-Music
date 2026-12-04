@@ -115,6 +115,7 @@ struct Shared {
     events: Sender<Event>,
     repaint: Mutex<Option<Box<dyn Fn() + Send>>>,
     device_lost: AtomicBool,
+    audio_cache: std::sync::OnceLock<crate::cache::Cache>,
     /// качественный пересэмплер (апскейл)
     hq: AtomicBool,
     /// сбросить хвост достройки верха (смена трека, перемотка)
@@ -138,6 +139,7 @@ impl Shared {
             events: tx,
             repaint: Mutex::new(None),
             device_lost: AtomicBool::new(false),
+            audio_cache: std::sync::OnceLock::new(),
             hq: AtomicBool::new(false),
             bwe_reset: AtomicBool::new(false),
         }
@@ -176,6 +178,7 @@ impl Engine {
         (Engine { sh, rt }, rx)
     }
     pub fn set_repaint(&self, f: Box<dyn Fn() + Send>) { *self.sh.repaint.lock().unwrap() = Some(f); }
+    pub fn set_audio_cache(&self, cache: crate::cache::Cache) { let _ = self.sh.audio_cache.set(cache); }
 
     fn rate(&self) -> u32 { self.sh.out_rate.load(Relaxed) }
 
@@ -591,10 +594,11 @@ struct HttpBuf { data: Vec<u8>, done: bool, err: Option<String>, len: Option<u64
 struct HttpSource { st: Arc<(Mutex<HttpBuf>, Condvar)>, pos: u64, cancel: Arc<AtomicBool> }
 
 impl HttpSource {
-    /// Звук YouTube: yt-dlp пишет файл m4a (AAC) в stdout, мы читаем его как обычный поток.
-    fn open_ytdlp(vid: &str, exe: &str, deck: &Deck) -> Result<HttpSource, String> {
+    /// yt-dlp пишет аудио в stdout, без загрузки видеодорожки.
+    fn open_ytdlp(vid: &str, exe: &str, deck: &Deck, cache: Option<crate::cache::Cache>) -> Result<HttpSource, String> {
         let cancel = deck.cancel.clone();
         let started = deck.created_at;
+        let key = crate::cache::key(&format!("youtube:{}", vid.split_once("#alt").map_or(vid, |(id, _)| id)));
         let mut child = crate::ytdlp::audio_pipe(exe, vid)?;
         let spawn_at = started.elapsed();
         let mut out = child.stdout.take().ok_or("yt-dlp: нет вывода")?;
@@ -639,7 +643,16 @@ impl HttpSource {
             if b.err.is_none() { b.err = error; }
             b.done = true;
             b.len = Some(b.data.len() as u64);
+            let completed = if ok && b.err.is_none() && !c2.load(Relaxed) && (10_000..=32 * 1024 * 1024).contains(&b.data.len()) {
+                cache.and_then(|cache| {
+                    let signature = b.data[..8].try_into().ok()?;
+                    let extension = crate::ytdlp::audio_extension(signature)?;
+                    Some((cache, extension, b.data.clone()))
+                })
+            } else { None };
             st2.1.notify_all();
+            drop(b);
+            if let Some((cache, extension, bytes)) = completed { cache.save_completed_audio(&key, extension, &bytes); }
         });
         let (m, cv) = &*st;
         let mut b = m.lock().unwrap();
@@ -770,6 +783,27 @@ fn failing_decoder_does_not_finish_the_track() {
     assert!(!deck.drained(), "a decoder failure must not trigger Ended or gapless playback");
 }
 
+fn codecs() -> &'static symphonia::core::codecs::registry::CodecRegistry {
+    use symphonia::core::{codecs::registry::CodecRegistry, common::Tier};
+    static CODECS: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut codecs = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut codecs);
+        codecs.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        codecs
+    })
+}
+
+#[test]
+fn native_codec_registry_decodes_opus() {
+    use symphonia::core::{audio::Audio, codecs::audio::{AudioCodecParameters, well_known::CODEC_ID_OPUS}, packet::PacketRef, units::{Duration, Timestamp}};
+    let mut params = AudioCodecParameters::new();
+    params.for_codec(CODEC_ID_OPUS).with_extra_data(Box::new(*b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0"));
+    let mut decoder = codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).unwrap();
+    let packet = PacketRef::new(0, Timestamp::from(0u32), Duration::from(960u64), &[0xfc, 0xff, 0xfe]);
+    assert_eq!(decoder.decode_ref(&packet).unwrap().frames(), 960);
+}
+
 fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Result<(), String> {
     let cancel = deck.cancel.clone();
     let (ms, ext): (Box<dyn MediaSource>, Option<String>) = match &src {
@@ -777,7 +811,7 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
         Src::Url(u) => (Box::new(HttpSource::open(u, rt, cancel.clone())?), ext_of(u)),
         Src::Ytdlp(v, exe) => {
             deck.trace_startup.store(true, Relaxed);
-            (Box::new(HttpSource::open_ytdlp(v, exe, deck)?), Some("m4a".into()))
+            (Box::new(HttpSource::open_ytdlp(v, exe, deck, sh.audio_cache.get().cloned())?), None)
         }
     };
     let mss = MediaSourceStream::new(ms, Default::default());
@@ -786,6 +820,7 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
     let mut format = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("формат не поддерживается: {e}"))?;
+    let matroska = format.format_info().short_name == "matroska";
     let track = format.default_track(TrackType::Audio).ok_or("в файле нет звуковой дорожки")?;
     let tid = track.id;
     let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or("нет параметров кодека")?.clone();
@@ -795,8 +830,14 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
     } else if let Some(n) = track.num_frames {
         let d = n as f64 / src_rate as f64;
         if d > 1.0 { f64_store(&deck.dur, d); }
+    } else {
+        let media = format.media_info();
+        if let Some(duration) = media.time_base.zip(media.duration).and_then(|(base, duration)| base.calc_duration(duration)) {
+            let seconds = duration.as_secs_f64();
+            if seconds > 1.0 { f64_store(&deck.dur, seconds); }
+        }
     }
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| format!("кодек не поддерживается: {e}"))?;
+    let mut decoder = codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| format!("кодек не поддерживается: {e}"))?;
     let mut rs = Resampler::default();
     let mut ws = Wsola::default();
     let mut pcm: Vec<f32> = vec![];
@@ -809,7 +850,18 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
         let req = deck.seek_req.lock().unwrap().take();
         if let Some(t) = req {
             let time = Time::try_from_secs_f64(t).unwrap_or(Time::ZERO);
-            match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(tid) }) {
+            let seek_to = || SeekTo::Time { time, track_id: Some(tid) };
+            let mut seek = format.seek(SeekMode::Accurate, seek_to());
+            // WebM без таблицы индексов находит только пакеты перед текущим курсором демультиплексора при повторном чтении.
+            if matroska && seek.as_ref().map_or_else(|_| true, |result| result.actual_ts > result.required_ts) {
+                let mut stream = format.into_inner();
+                stream.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+                format = symphonia::default::get_probe()
+                    .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+                    .map_err(|error| error.to_string())?;
+                seek = format.seek(SeekMode::Accurate, seek_to());
+            }
+            match seek {
                 Ok(s) => {
                     decoder.reset();
                     rs = Resampler::default();
