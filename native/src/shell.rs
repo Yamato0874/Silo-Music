@@ -423,6 +423,7 @@ impl SiloApp {
     fn queue_panel(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let up = self.upcoming();
+        let queue: Vec<_> = self.cur().into_iter().chain(&up).cloned().collect();
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.t("queue")).font(bold(17.0)));
             if !up.is_empty() { ui.label(RichText::new(up.len().to_string()).color(pal.mut_)); }
@@ -444,6 +445,7 @@ impl SiloApp {
                 }
             });
         });
+        self.download_all_button(ui, &queue, true);
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(c) = self.cur().cloned() {

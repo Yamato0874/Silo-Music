@@ -37,8 +37,9 @@ pub struct Pages {
     q: String,
     q_changed_at: Option<f64>,
     search: SearchRequest,
-    res: Option<Tracks>,
-    search_local: Option<Tracks>,
+    pub(crate) res: Option<Tracks>,
+    pub(crate) search_owns_queue: bool,
+    downloads_revision: u64,
     search_selection: Option<String>,
     search_scroll_to_selection: bool,
     warn: Vec<String>,
@@ -136,23 +137,29 @@ fn day_key(off_days: i64) -> String { let d = std::time::SystemTime::now().durat
 
 impl SiloApp {
     /// После скачивания трека список «Загрузки» и сведения о папке перечитываются.
-    pub fn pages_reset_downloads(&mut self) { self.pages.dl_dir = None; self.pages.lists.remove("downloads"); }
+    pub fn pages_reset_downloads(&mut self) {
+        self.pages.dl_dir = None;
+        self.pages.downloads = None;
+        self.pages.downloads_revision += 1;
+        if self.pages.pl_virt == "dl" { self.pages.pl_reload = true; }
+    }
     /// Для снимков экрана: показать шаг знакомства.
     pub fn demo_onboarding(&mut self, step: u8) { self.stage = false; self.show_q = false; self.show_l = false; self.karaoke = false; self.prefs.onboarded = false; self.pages.onb_keys = Some(false); self.pages.onb_step = step.into(); }
     pub fn demo_query(&mut self, q: &str) { self.pages.q = q.into(); self.search_go(None, false); }
     pub fn demo_set_tab(&mut self, t: &str) { self.pages.set_tab = t.into(); }
     pub fn open_settings_tab(&mut self, t: &str) { self.pages.set_tab = t.into(); self.tab = Tab::Settings; }
     pub fn demo_results(&self) -> Vec<Track> {
-        self.pages.search_local.iter().chain(self.pages.res.iter()).flat_map(|r| r.iter().cloned()).collect()
+        self.pages.res.as_ref().map(|tracks| tracks.to_vec()).unwrap_or_default()
     }
     pub fn demo_search_sections(&self) -> (usize, usize, bool) {
-        (self.pages.search_local.as_ref().map_or(0, |r| r.len()), self.pages.res.as_ref().map_or(0, |r| r.len()), self.pages.search.busy())
+        let local = self.pages.res.iter().flat_map(|tracks| tracks.iter()).filter(|track| track.source == "local").count();
+        (local, self.demo_result_count() - local, self.pages.search.busy())
     }
     pub fn demo_result_count(&self) -> usize {
-        self.pages.search_local.as_ref().map_or(0, |r| r.len()) + self.pages.res.as_ref().map_or(0, |r| r.len())
+        self.pages.res.as_ref().map_or(0, |tracks| tracks.len())
     }
     pub fn demo_first_result(&self) -> Option<Track> {
-        self.pages.search_local.iter().chain(self.pages.res.iter()).find_map(|r| r.first().cloned())
+        self.pages.res.as_ref().and_then(|tracks| tracks.first().cloned())
     }
     fn push(&mut self, a: Act) { self.pages.acts.push(a); }
 
@@ -193,7 +200,7 @@ impl SiloApp {
         for (k, &i) in shown.iter().take(limit).enumerate() {
             let t = &tracks[i];
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click_and_drag());
-            let selected = matches!(key, "search-local" | "search-online") && self.pages.search_selection.as_deref() == Some(t.id.as_str());
+            let selected = key == "search" && self.pages.search_selection.as_deref() == Some(t.id.as_str());
             if selected && self.pages.search_scroll_to_selection {
                 if !ui.is_rect_visible(rect) { ui.scroll_to_rect(rect, None); }
                 self.pages.search_scroll_to_selection = false;
@@ -275,6 +282,18 @@ impl SiloApp {
         let has = list.as_ref().is_some_and(|l| !l.is_empty());
         if btn_off(ui, &pal, V::Primary, Some("play"), self.t("playAll"), has).clicked() { if let Some(l) = list { self.push(Act::Play(l.clone(), 0)); } }
         if btn_off(ui, &pal, V::Solid, Some("shuffle"), "", has).on_hover_text(self.t("shufflePlay")).clicked() { if let Some(l) = list { self.push(Act::Play(Arc::new(SiloApp::shuffle_list(l)), 0)); } }
+        if let Some(list) = list { self.download_all_button(ui, list, true); }
+    }
+
+    pub(crate) fn download_all_button(&mut self, ui: &mut Ui, tracks: &[Track], complete: bool) {
+        if !tracks.iter().any(be::can_download) { return; }
+        let label = match self.download_progress {
+            Some((done, total)) => format!("{} {done}/{total}", self.t("downloading")),
+            None => self.t("downloadAll").to_owned(),
+        };
+        if btn_off(ui, &self.pal, V::Solid, Some("download"), &label, complete && self.download_progress.is_none()).clicked() {
+            self.push(Act::DownloadAll(Arc::new(tracks.to_vec())));
+        }
     }
 
     // ---------- главная ----------
@@ -575,7 +594,7 @@ impl SiloApp {
             self.pages.q_changed_at = Some(now);
             self.pages.search.invalidate();
             self.pages.res = None;
-            self.pages.search_local = None;
+            self.pages.search_owns_queue = false;
             self.pages.search_selection = None;
             self.pages.warn.clear();
         }
@@ -614,10 +633,8 @@ impl SiloApp {
                 });
             });
         }
-        if self.pages.search_local.is_none() {
-            for w in &self.pages.warn { notice(ui, &pal, "alert", w, |_| false); }
-        }
-        if self.pages.res.is_none() && self.pages.search_local.is_none() && !self.pages.search.busy() {
+        for w in &self.pages.warn { notice(ui, &pal, "alert", w, |_| false); }
+        if self.pages.res.is_none() && !self.pages.search.busy() {
             let recent = self.pages.recent.clone().unwrap_or_default();
             if !recent.is_empty() {
                 let mut clear = false;
@@ -638,45 +655,24 @@ impl SiloApp {
             }
             if recent.is_empty() && self.prefs.tastes.is_empty() { empty(ui, &pal, "search", self.t("searchEmptyT"), self.t("searchEmpty"), |_| {}); }
         }
-        if let Some(local) = self.pages.search_local.clone() {
-            if !local.is_empty() {
-                section_head(ui, &pal, self.t("downloaded"), |_| {});
-                self.track_list(ui, "search-local", &local, false, true, None);
-            }
-            if self.online && !q.is_empty() {
-                section_head(ui, &pal, "YouTube", |ui| {
-                    if self.pages.search.busy() { spinner(ui, &pal, 16.0); }
-                });
-                for w in &self.pages.warn { notice(ui, &pal, "alert", w, |_| false); }
-                if let Some(online) = self.pages.res.clone().filter(|r| !r.is_empty()) {
-                    self.track_list(ui, "search-online", &online, false, true, None);
-                } else if self.pages.search.busy() {
-                    skeleton_rows(ui, &pal, 3);
-                } else if self.pages.warn.is_empty() {
-                    ui.label(RichText::new(self.t("noResults")).color(pal.mut_));
-                }
-            } else if local.is_empty() {
-                empty(ui, &pal, "search", self.t("noResults"), self.t("noResultsHint"), |_| {});
-            }
-        } else if self.pages.search.busy() && self.pages.res.is_none() {
+        let busy = self.pages.search.busy();
+        if let Some(tracks) = self.pages.res.clone().filter(|tracks| !tracks.is_empty()) {
+            ui.horizontal(|ui| {
+                self.download_all_button(ui, &tracks, !busy);
+                if busy { spinner(ui, &pal, 16.0); }
+            });
+            self.track_list(ui, "search", &tracks, false, true, None);
+        } else if busy {
             skeleton_rows(ui, &pal, 5);
-        } else if let Some(r) = self.pages.res.clone() {
-            if r.is_empty() { empty(ui, &pal, "search", self.t("noResults"), self.t("noResultsHint"), |_| {}); } else {
-                self.track_list(ui, "search", &r, false, true, None);
-                if !q.is_empty() && !is_link {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new(self.t("searchYtHint")).color(pal.mut_).size(12.5));
-                }
-            }
+        } else if self.pages.res.is_some() && self.pages.warn.is_empty() {
+            empty(ui, &pal, "search", self.t("noResults"), self.t("noResultsHint"), |_| {});
         }
     }
 
     fn move_search_selection(&mut self, direction: isize) {
-        let Some(local) = self.pages.search_local.as_ref() else { return };
-        let limit = |key| self.pages.lists.get(key).map_or(100, |list| list.limit);
-        let online = self.pages.res.iter().flat_map(|tracks| tracks.iter());
-        let tracks: Vec<_> = local.iter().take(limit("search-local"))
-            .chain(online.take(limit("search-online"))).collect();
+        let Some(tracks) = self.pages.res.as_ref() else { return };
+        let limit = self.pages.lists.get("search").map_or(100, |list| list.limit);
+        let tracks = &tracks[..tracks.len().min(limit)];
         if tracks.is_empty() { return; }
         let next = match tracks.iter().position(|t| self.pages.search_selection.as_deref() == Some(t.id.as_str())) {
             Some(index) => (index as isize + direction).clamp(0, tracks.len() as isize - 1) as usize,
@@ -689,10 +685,9 @@ impl SiloApp {
 
     fn play_search_selection(&mut self) {
         let Some(id) = self.pages.search_selection.as_deref() else { return };
-        for tracks in self.pages.search_local.iter().chain(self.pages.res.iter()) {
+        if let Some(tracks) = self.pages.res.as_ref() {
             if let Some(index) = tracks.iter().position(|t| t.id == id) {
                 self.push(Act::Play(tracks.clone(), index));
-                return;
             }
         }
     }
@@ -721,8 +716,9 @@ impl SiloApp {
         let Some((my, cancel)) = self.pages.search.begin(by_tags.is_none().then_some(q.as_str()), auto) else { return };
         self.pages.warn.clear();
         self.pages.res = None;
-        self.pages.search_local = None;
+        self.pages.search_owns_queue = false;
         self.pages.search_selection = None;
+        if let Some(list) = self.pages.lists.get_mut("search") { list.limit = 100; }
         let b = self.be.clone();
         if by_tags.is_none() && (q.starts_with("https://") || q.starts_with("http://")) && ["soundcloud.com", "youtube.com", "youtu.be"].iter().any(|h| q.contains(h)) {
             self.spawn(async move { be::link_track(q).await }, move |a, r| {
@@ -742,22 +738,34 @@ impl SiloApp {
         let publish_local = self.deferred_ui();
         self.spawn(async move {
             let mut local = be::db(&b).search_downloads(&q).unwrap_or_default();
+            local.retain(|track| std::path::Path::new(&track.audio).is_file());
             be::drop_banned(&b, &mut local);
             let local = Arc::new(local);
             let display = local.clone();
             publish_local(Box::new(move |a| {
-                if a.pages.search.is_pending(my) { a.pages.search_local = Some(display); }
+                if a.pages.search.is_pending(my) { a.pages.res = Some(display); }
             }));
-            if !online || q.is_empty() || cancel.load(Relaxed) { return Ok((vec![], vec![])); }
+            if !online || q.is_empty() || cancel.load(Relaxed) { return (local, vec![], vec![]); }
             let mut tracks = match be::search_music_online(&b, exe, &q, cancel).await {
                 Ok(tracks) => tracks,
-                Err(error) => return Ok((vec![], vec![error])),
+                Err(error) => return (local, vec![], vec![error]),
             };
-            let mut known: HashSet<String> = local.iter().map(|t| t.id.clone()).collect();
-            tracks.retain(|t| known.insert(t.id.clone()));
             be::drop_banned(&b, &mut tracks);
-            Ok((tracks, vec![]))
-        }, move |a, r| a.search_done(my, r));
+            (local, tracks, vec![])
+        }, move |a, (local, mut online, warnings)| {
+            if !a.pages.search.is_pending(my) { return; }
+            let mut known: HashSet<_> = local.iter().map(|track| be::track_identity(&track.id).to_owned()).collect();
+            online.retain(|track| known.insert(be::track_identity(&track.id).to_owned()));
+            if a.pages.search_owns_queue && a.cur().is_some() {
+                let mut queued: HashSet<_> = a.queue.iter().map(|track| be::track_identity(&track.id).to_owned()).collect();
+                for track in &online {
+                    if queued.insert(be::track_identity(&track.id).to_owned()) { a.enqueue(track.clone(), false); }
+                }
+            }
+            let mut tracks = Arc::unwrap_or_clone(local);
+            tracks.extend(online);
+            a.search_done(my, Ok((tracks, warnings)));
+        });
     }
     fn search_done(&mut self, my: u64, r: Result<(Vec<Track>, Vec<String>), String>) {
         if !self.pages.search.finish(my) { return; }
@@ -766,8 +774,6 @@ impl SiloApp {
                 for x in &e { crate::app::diag(x); }
                 self.pages.warn = if self.prefs.show_errors || v.is_empty() { e } else { vec![] };
                 self.pages.res = Some(Arc::new(v));
-                if let Some(l) = self.pages.lists.get_mut("search") { l.limit = 100; }
-                if let Some(l) = self.pages.lists.get_mut("search-online") { l.limit = 100; }
             }
             Err(e) => self.err(e),
         }
@@ -919,7 +925,12 @@ impl SiloApp {
     pub fn page_downloads(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let b = self.be.clone();
-        self.load_once("downloads", self.pages.downloads.is_some(), async move { be::list_downloads(&b) }, |a, r| a.pages.downloads = Some(Arc::new(r.unwrap_or_default().into_iter().map(|x| x.0).collect())));
+        let revision = self.pages.downloads_revision;
+        self.load_once("downloads", self.pages.downloads.is_some(), async move { be::list_downloads(&b) }, move |a, r| {
+            if a.pages.downloads_revision == revision {
+                a.pages.downloads = Some(Arc::new(r.unwrap_or_default().into_iter().map(|x| x.0).collect()));
+            }
+        });
         let d = self.pages.downloads.clone();
         let sub = d.as_ref().filter(|x| !x.is_empty()).map(|x| summary(self.en(), x)).unwrap_or_else(|| self.t("downloadsHint").into());
         page_head(ui, &pal, self.t("downloads"), &sub, |ui| self.play_buttons(ui, &d));
@@ -979,10 +990,15 @@ impl SiloApp {
             if let Some(id) = self.pages.pl_sel {
                 self.pages.loading.insert("pl");
                 let b = self.be.clone();
-                self.spawn(async move { be::playlist_tracks(&b, id) }, |a, r| { a.pages.loading.remove("pl"); a.pages.pl_tracks = Some(Arc::new(r.unwrap_or_default())); });
+                self.spawn(async move { be::playlist_tracks(&b, id) }, move |a, r| {
+                    a.pages.loading.remove("pl");
+                    if a.pages.pl_sel == Some(id) { a.pages.pl_tracks = Some(Arc::new(r.unwrap_or_default())); }
+                });
             } else if !self.pages.pl_virt.is_empty() {
                 self.pages.loading.insert("pl");
                 let (b, k) = (self.be.clone(), self.pages.pl_virt.clone());
+                let selected = k.clone();
+                let revision = self.pages.downloads_revision;
                 self.spawn(async move {
                     match k.as_str() {
                         "top" => be::stats(&b).map(|s| s["all"]["tracks"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| serde_json::from_value(x["track"].clone()).ok()).collect()).unwrap_or_default(),
@@ -990,7 +1006,12 @@ impl SiloApp {
                         "dl" => be::list_downloads(&b).unwrap_or_default().into_iter().map(|x| x.0).collect(),
                         _ => { let recent: HashSet<String> = be::history(&b).unwrap_or_default().into_iter().take(300).map(|x| x.id).collect(); be::liked_tracks(&b).unwrap_or_default().into_iter().filter(|x| !recent.contains(&x.id)).collect() }
                     }
-                }, |a, r: Vec<Track>| { a.pages.loading.remove("pl"); a.pages.pl_tracks = Some(Arc::new(r)); });
+                }, move |a, r: Vec<Track>| {
+                    a.pages.loading.remove("pl");
+                    if a.pages.pl_sel.is_none() && a.pages.pl_virt == selected && (selected != "dl" || a.pages.downloads_revision == revision) {
+                        a.pages.pl_tracks = Some(Arc::new(r));
+                    }
+                });
             }
         }
         let total = ui.available_width();

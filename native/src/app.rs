@@ -100,6 +100,7 @@ pub enum Act {
     Info(Track),
     Copy(String, String),
     Download(Track),
+    DownloadAll(Tracks),
     AddToPl(i64, String, Track),
     RemoveFromPl(i64, Track),
     MovePl(i64, usize, usize),
@@ -204,6 +205,8 @@ pub struct SiloApp {
     yt_retry: HashMap<String, u8>,
     yt_retry_at: Option<(String, f64)>,
     yt_failed: Option<u64>,
+    download_paths: HashMap<String, String>,
+    pub download_progress: Option<(usize, usize)>,
     yt_alt: HashMap<String, u8>,
 }
 
@@ -225,7 +228,10 @@ impl SiloApp {
         let local = std::env::var_os("SILO_LOCAL_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("app.silo.player.native"));
         let cache = crate::cache::Cache::new(&local.join("cache"));
         let enh = crate::enhance::Enhancer::new(local.join("ai"), rt.clone(), ctx.clone());
+        let download_paths = be::db(&be).download_paths().unwrap_or_default().into_iter()
+            .map(|(id, path)| (be::track_identity(&id).to_owned(), path)).collect();
         let mut app = SiloApp {
+            download_paths, download_progress: None,
             cache, enh, prefetch_at: 0.0, youtube_prefetch_cancel: None, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_failed: None, yt_alt: HashMap::new(),
             imgs: Images::new(rt.clone()),
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
@@ -271,7 +277,7 @@ impl SiloApp {
         });
     }
 
-    pub fn deferred_ui(&self) -> impl FnOnce(Job) + Send + 'static {
+    pub fn deferred_ui(&self) -> impl Fn(Job) + Send + 'static {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         move |job| { if tx.send(job).is_ok() { ctx.request_repaint(); } }
     }
@@ -325,6 +331,7 @@ impl SiloApp {
 
     pub fn play(&mut self, list: Vec<Track>, i: usize, keep_wave: bool) {
         if list.is_empty() { return; }
+        self.pages.search_owns_queue = false;
         self.yt_retry_at = None;
         self.yt_retry.clear();
         self.yt_alt.clear();
@@ -516,7 +523,11 @@ impl SiloApp {
 
     pub fn apply(&mut self, act: Act) {
         match act {
-            Act::Play(l, i) => self.play(l.to_vec(), i, false),
+            Act::Play(l, i) => {
+                let from_search = self.tab == Tab::Search && self.pages.res.as_ref().is_some_and(|result| Arc::ptr_eq(result, &l));
+                self.play(l.to_vec(), i, false);
+                self.pages.search_owns_queue = from_search;
+            }
             Act::PlayNext(t) => { self.enqueue(t, true); self.toast(self.t("addedNext"), ToastKind::Ok); }
             Act::AddQueue(t) => { self.enqueue(t, false); self.toast(self.t("addedQueue"), ToastKind::Ok); }
             Act::Radio(t) => self.radio(&t),
@@ -524,17 +535,8 @@ impl SiloApp {
             Act::Artist(n) => { self.artist = n; self.tab = Tab::Artist; self.pages.artist_for.clear(); }
             Act::Info(t) => self.asks.push(Ask::Info(t)),
             Act::Copy(s, msg) => { self.ctx.copy_text(s); self.toast(msg, ToastKind::Ok); }
-            Act::Download(t) => {
-                self.toast(format!("{}: {}", self.t("downloading"), t.name), ToastKind::Info);
-                let b = self.be.clone();
-                let name = t.name.clone();
-                // YouTube-треки скачиваются через библиотеку yt-dlp, остальные (Jamendo и т. п.) обычным способом
-                let exe = if t.source == "youtube" { self.ytdlp_exe() } else { None };
-                self.spawn(async move { match exe { Some(exe) => be::download_youtube(&b, exe, t).await, None => be::download_track(&b, t).await } }, move |a, r| match r {
-                    Ok(_) => { a.toast(format!("{}: {name}", a.t("downloaded")), ToastKind::Ok); a.pages_reset_downloads(); }
-                    Err(e) => { diag(&e); a.toast(format!("Не удалось скачать: {name}"), ToastKind::Error); }
-                });
-            }
+            Act::Download(t) => self.start_downloads(vec![t]),
+            Act::DownloadAll(tracks) => self.start_downloads(tracks.to_vec()),
             Act::AddToPl(id, name, t) => {
                 let b = self.be.clone();
                 self.spawn(async move { be::add_to_playlist(&b, id, t) }, move |a, r| match r { Ok(_) => { a.refresh_playlists(); a.toast(format!("{} «{name}»", a.t("addedTo")), ToastKind::Ok); } Err(e) => a.err(e) });
@@ -582,9 +584,73 @@ impl SiloApp {
             c.2.clone()
         })
     }
+    fn downloaded_file(&self, track: &Track) -> Option<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(self.download_paths.get(be::track_identity(&track.id))?);
+        path.is_file().then_some(path)
+    }
+
+    fn start_downloads(&mut self, tracks: Vec<Track>) {
+        if self.download_progress.is_some() { self.toast(self.t("downloadsRunning"), ToastKind::Info); return; }
+        let mut seen = HashSet::new();
+        let tracks: Vec<_> = tracks.into_iter().filter(|track| be::can_download(track)
+            && seen.insert(be::track_identity(&track.id).to_owned())).collect();
+        let total = tracks.len();
+        if total == 0 { return; }
+        self.download_progress = Some((0, total));
+        let (backend, cache, existing) = (self.be.clone(), self.cache.clone(), self.download_paths.clone());
+        let exe = self.ytdlp_exe();
+        let progress = self.deferred_ui();
+        self.toast(self.t("downloadsRunning"), ToastKind::Info);
+        self.spawn(async move {
+            let (mut saved, mut skipped, mut failed) = (0, 0, 0);
+            let mut youtube_signin_required = false;
+            for (index, track) in tracks.into_iter().enumerate() {
+                let id = be::track_identity(&track.id).to_owned();
+                let path = if existing.get(&id).is_some_and(|path| std::path::Path::new(path).is_file()) {
+                    skipped += 1;
+                    None
+                } else {
+                    let result = if track.source == "youtube" {
+                        let cached = cache.orig(&crate::cache::key(&id));
+                        if youtube_signin_required && cached.is_none() {
+                            Err("YouTube требует вход".into())
+                        } else {
+                            let downloader = if youtube_signin_required { None } else { exe.clone() };
+                            be::download_youtube(&backend, downloader, track, cached).await
+                        }
+                    } else { be::download_track(&backend, track).await };
+                    match result {
+                        Ok(path) => { saved += 1; Some(path) }
+                        Err(error) => {
+                            failed += 1;
+                            youtube_signin_required |= crate::ytdlp::requires_youtube_signin(&error);
+                            diag(&format!("Загрузка {id}: {error}"));
+                            None
+                        }
+                    }
+                };
+                progress(Box::new(move |app| {
+                    app.download_progress = Some((index + 1, total));
+                    if let Some(path) = path {
+                        app.download_paths.insert(id, path);
+                        app.pages_reset_downloads();
+                    }
+                }));
+            }
+            (saved, skipped, failed, youtube_signin_required)
+        }, move |app, (saved, skipped, failed, youtube_signin_required)| {
+            app.download_progress = None;
+            let mut text = if app.en() { format!("Downloaded {saved} · already saved {skipped} · failed {failed}") }
+                       else { format!("Скачано {saved} · уже было {skipped} · ошибок {failed}") };
+            if youtube_signin_required { text.push_str(if app.en() { " · YouTube requires sign-in" } else { " · YouTube требует вход" }); }
+            app.toast(text, if failed == 0 { ToastKind::Ok } else { ToastKind::Error });
+        });
+    }
+
     /// Файл с оригиналом трека для улучшения: свой локальный файл или скачанный в кэш.
     fn orig_file(&self, t: &Track) -> Option<std::path::PathBuf> {
         if t.source == "local" { let p = std::path::PathBuf::from(&t.audio); return p.is_file().then_some(p); }
+        if let Some(path) = self.downloaded_file(t) { return Some(path); }
         self.cache.orig(&crate::cache::key(&t.id))
     }
     /// Как играть трек: улучшенный файл из кэша, скачанный оригинал, поток или встроенный официальный плеер. Второе значение: звучит улучшенная версия.
@@ -594,6 +660,7 @@ impl SiloApp {
         let embed_only = t.source == "soundcloud" || (t.source == "youtube" && (self.prefs.yt_mode != "ytdlp" || self.force_embed.contains(&t.id)));
         if !embed_only {
             if self.prefs.upscale == 2 && self.enh.ready() { if let Some(p) = self.cache.enhanced(&key) { return Some((file(p), true)); } }
+            if let Some(p) = self.downloaded_file(t) { return Some((file(p), false)); }
             if t.source != "local" { if let Some(p) = self.cache.orig(&key) { return Some((file(p), false)); } }
         }
         match t.source.as_str() {
@@ -609,9 +676,10 @@ impl SiloApp {
     /// Скачать трек в кэш заранее (YouTube через yt-dlp или прямой адрес), если его там ещё нет.
     fn ensure_cached(&mut self, t: &Track, now: f64) {
         let key = crate::cache::key(&t.id);
-        if matches!(t.source.as_str(), "local" | "soundcloud" | "deezer") || self.cache.orig(&key).is_some() { return; }
+        if matches!(t.source.as_str(), "local" | "soundcloud" | "deezer") || self.downloaded_file(t).is_some() || self.cache.orig(&key).is_some() { return; }
         let (cache, ctx) = (self.cache.clone(), self.ctx.clone());
         if t.source == "youtube" {
+            if self.download_progress.is_some() { return; }
             let Some(exe) = self.ytdlp_exe() else { return };
             static PREFETCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let Ok(slot) = PREFETCH.try_acquire() else { return };
@@ -707,10 +775,12 @@ impl SiloApp {
                     self.preloaded = None;
                     self.route = Route::None;
                     if let Some(c) = yt {
+                        self.download_paths.remove(be::track_identity(&c.id));
                         if let Some(p) = self.cache.orig(&crate::cache::key(&c.id)) { let _ = std::fs::remove_file(p); }
                         let n = *self.yt_retry.get(&c.id).unwrap_or(&0);
                         diag(&format!("yt-dlp не отдал звук ({}, попытка {}): {m}", c.id, n + 1));
-                        if n < 2 {
+                        let needs_signin = crate::ytdlp::requires_youtube_signin(&m);
+                        if n < 2 && !needs_signin {
                             self.yt_retry.insert(c.id.clone(), n + 1);
                             self.yt_alt.insert(c.id.clone(), n + 1);
                             self.yt_retry_at = Some((c.id.clone(), now + if n == 0 { 0.3 } else { 1.5 * n as f64 }));
@@ -718,7 +788,8 @@ impl SiloApp {
                             self.yt_retry.remove(&c.id);
                             self.yt_alt.remove(&c.id);
                             self.yt_failed = Some(t);
-                            self.toast(format!("{}: {m}", self.t("ytDlpFail")), ToastKind::Error);
+                            let message = if needs_signin { self.t("ytDlpSignin").to_owned() } else { format!("{}: {m}", self.t("ytDlpFail")) };
+                            self.toast(message, ToastKind::Error);
                         }
                     } else {
                         self.err(format!("{}: {m}", cur.as_ref().map(|c| c.name.clone()).unwrap_or_default()));

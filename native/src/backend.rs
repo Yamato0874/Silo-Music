@@ -915,22 +915,48 @@ pub fn remove_from_playlist(s: &App, id: i64, track_id: String) -> R<()> {
 pub fn list_downloads(s: &App) -> R<Vec<(Track, String)>> {
     db(&s).list_downloads().map_err(e)
 }
-/// Скачивание только если лицензия трека это разрешает (audiodownload_allowed).
-/// Скачать звук YouTube-трека через yt-dlp (m4a) в папку загрузок и записать в «Загрузки».
-pub async fn download_youtube(s: &App, exe: String, track: Track) -> R<String> {
-    let vid = track.id.trim_start_matches("youtube:").to_string();
-    let safe = |x: &str| x.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>();
-    let dir = download_dir(&s)?;
-    std::fs::create_dir_all(&dir).map_err(e)?;
-    let path = dir.join(format!("{} - {}.m4a", safe(&track.artist), safe(&track.name)));
-    let p2 = path.clone();
-    tokio::task::spawn_blocking(move || crate::ytdlp::audio_file(&exe, &vid, &p2)).await.map_err(e)?.map_err(|x| x)?;
-    let p = path.to_string_lossy().to_string();
-    let local = Track { id: format!("local:{}", track.id), source: "local".into(), audio: p.clone(), ..track };
-    db(&s).save_download(&local, &p).map_err(e)?;
-    Ok(p)
+pub fn track_identity(id: &str) -> &str {
+    id.strip_prefix("local:")
+        .filter(|origin| ["youtube:", "jamendo:", "ccmixter:", "archive:"].iter().any(|prefix| origin.starts_with(prefix)))
+        .unwrap_or(id)
 }
 
+pub fn can_download(track: &Track) -> bool {
+    track.source == "youtube" || (["jamendo", "ccmixter", "archive"].contains(&track.source.as_str())
+        && track.download_allowed && !track.download_url.is_empty())
+}
+
+fn download_path(s: &App, track: &Track, extension: &str) -> R<PathBuf> {
+    let safe = |x: &str| x.chars().take(48).map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>();
+    let dir = download_dir(s)?;
+    std::fs::create_dir_all(&dir).map_err(e)?;
+    Ok(dir.join(format!("{} - {} [{}].{extension}", safe(&track.artist), safe(&track.name), crate::cache::key(&track.id))))
+}
+
+fn finish_download(s: &App, track: Track, path: &std::path::Path) -> R<String> {
+    let p = path.to_string_lossy().to_string();
+    let local = Track { id: format!("local:{}", track.id), source: "local".into(), audio: p.clone(), ..track };
+    db(s).save_download(&local, &p).map_err(e)?;
+    Ok(p)
+}
+/// Скачать звук YouTube-трека через yt-dlp (m4a) в папку загрузок и записать в «Загрузки».
+pub async fn download_youtube(s: &App, exe: Option<String>, track: Track, cached: Option<PathBuf>) -> R<String> {
+    let vid = track.id.trim_start_matches("youtube:").to_string();
+    let path = download_path(s, &track, "m4a")?;
+    let p2 = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let tmp = p2.with_extension("partial.m4a");
+        let copied = cached.is_some_and(|source| std::fs::copy(source, &tmp).is_ok_and(|bytes| bytes >= 10_000));
+        let result = if copied { Ok(()) } else {
+            exe.ok_or_else(|| "yt-dlp не найден".to_owned()).and_then(|exe| crate::ytdlp::audio_file(&exe, &vid, &tmp))
+        }.and_then(|()| std::fs::rename(&tmp, &p2).map_err(e));
+        if result.is_err() { let _ = std::fs::remove_file(tmp); }
+        result
+    }).await.map_err(e)??;
+    finish_download(s, track, &path)
+}
+
+/// Скачивание только если лицензия трека это разрешает (audiodownload_allowed).
 pub async fn download_track(s: &App, track: Track) -> R<String> {
     if !["jamendo", "ccmixter", "archive"].contains(&track.source.as_str()) {
         return Err("Скачивать можно только треки Jamendo, ccMixter и Internet Archive с открытой лицензией".into());
@@ -940,20 +966,18 @@ pub async fn download_track(s: &App, track: Track) -> R<String> {
     }
     // скачиваем потоком: большой FLAC не держится целиком в памяти
     let mut resp = silo_core::http().get(&track.download_url).send().await.map_err(e)?.error_for_status().map_err(e)?;
-    let safe = |x: &str| x.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>();
-    let dir = download_dir(&s)?;
-    std::fs::create_dir_all(&dir).map_err(e)?;
-    let path = dir.join(format!("{} - {}.mp3", safe(&track.artist), safe(&track.name)));
-    {
+    let path = download_path(s, &track, "mp3")?;
+    let tmp = path.with_extension("mp3.part");
+    let result = async {
         use std::io::Write;
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).map_err(e)?);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(e)?);
         while let Some(c) = resp.chunk().await.map_err(e)? { f.write_all(&c).map_err(e)?; }
         f.flush().map_err(e)?;
-    }
-    let p = path.to_string_lossy().to_string();
-    let local = Track { id: format!("local:{}", track.id), source: "local".into(), audio: p.clone(), ..track };
-    db(&s).save_download(&local, &p).map_err(e)?;
-    Ok(p)
+        Ok::<(), String>(())
+    }.await.and_then(|()| std::fs::rename(&tmp, &path).map_err(e));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result?;
+    finish_download(s, track, &path)
 }
 
 

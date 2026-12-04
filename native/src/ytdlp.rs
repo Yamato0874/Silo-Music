@@ -111,6 +111,8 @@ fn knows(exe: &str, flag: &str) -> bool {
 
 /// Node.js нужен новым версиям yt-dlp для разбора защиты YouTube (по умолчанию он включён только для Deno).
 fn node_path() -> Option<String> {
+    let bundled = std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("runtime").join("node.exe")));
+    if let Some(path) = bundled.filter(|path| path.is_file()) { return Some(path.to_string_lossy().into_owned()); }
     let p = std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join("node.exe")).find(|p| p.is_file()));
     p.or_else(|| ["C:\\Program Files\\nodejs\\node.exe"].iter().map(PathBuf::from).find(|p| p.is_file())).map(|p| p.to_string_lossy().to_string())
 }
@@ -178,6 +180,11 @@ fn base(exe: &str) -> Command {
 pub fn last_line(b: &[u8]) -> String {
     let s = String::from_utf8_lossy(b);
     s.lines().filter(|l| l.contains("ERROR")).last().or_else(|| s.lines().last()).unwrap_or("yt-dlp").trim().to_string()
+}
+
+pub fn requires_youtube_signin(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("sign in to confirm") && error.contains("not a bot")
 }
 
 /// Версия yt-dlp (для проверки в настройках).
@@ -258,6 +265,7 @@ pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cance
         if status.success() { ok = true; break; }
         err = last_line(&stderr);
         crate::app::diag(&format!("подготовка {vid}, попытка {}: {err}", attempt + 1));
+        if requires_youtube_signin(&err) { break; }
     }
     if !ok || cancelled() {
         let _ = std::fs::remove_file(out);
@@ -389,6 +397,12 @@ pub fn song_search_url(q: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_explicit_youtube_bot_check_requires_signin() {
+        assert!(requires_youtube_signin("ERROR: Sign in to confirm you’re not a bot."));
+        assert!(!requires_youtube_signin("Requested format is not available"));
+        assert!(!requires_youtube_signin("Sign in to confirm your age"));
+    }
     #[test]
     fn cancelled_prefetch_stops_child_promptly() {
         let cancel = std::sync::Arc::new(AtomicBool::new(false));

@@ -81,6 +81,13 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
             app.prefs.ytdlp_path = std::env::var("SILO_FAKE_YTDLP").unwrap_or_default();
             if let Ok(u) = std::env::var("SILO_UPSCALE") { app.prefs.upscale = u.parse().unwrap_or(0); }
             if std::env::var("SILO_HOLD").is_ok() { app.prefs.repeat = "one".into(); app.prefs.gapless = false; }
+            if let Ok(id) = std::env::var("SILO_SELFTEST_VIDEO_ID") {
+                app.play(vec![crate::ytdlp::yt_track(&id, "YouTube fixture", "", 0)], 0, false);
+                app.bench_step = 2;
+                app.selftest_at = t;
+                log(app, "explicit YouTube track selected");
+                return;
+            }
             app.tab = Tab::Search; app.demo_query("кино группа крови");
             app.bench_step = 1; app.selftest_at = t; log(app, "search sent");
         }
@@ -144,7 +151,10 @@ fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
             let mut local = silo_core::model::Track::stub("local:fixture", vec![]);
             local.name = "Example local search fixture".into();
             local.source = "local".into();
-            crate::backend::db(&app.be).save_download(&local, "fixture.wav").unwrap();
+            let file = std::path::PathBuf::from(std::env::var_os("SILO_DATA_DIR").unwrap()).join("fixture.wav");
+            std::fs::write(&file, []).unwrap();
+            local.audio = file.to_string_lossy().into_owned();
+            crate::backend::db(&app.be).save_download(&local, &local.audio).unwrap();
             app.tab = Tab::Search;
             app.demo_query("search fixture");
             app.bench_step = 1;
@@ -152,13 +162,41 @@ fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
         }
         1 if app.demo_search_sections() == (1, 0, true) => {
             eprintln!("[search-sections] local result visible while online is pending");
+            app.apply(crate::app::Act::Play(app.pages.res.clone().unwrap(), 0));
             app.bench_step = 2;
         }
         2 if app.demo_search_sections() == (1, 1, false) => {
-            eprintln!("[search-sections] online result arrived without replacing local result");
+            assert_eq!(app.queue.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(), ["local:fixture", "youtube:GFDuNIFqnjc"]);
+            assert_eq!(app.cur().map(|track| track.id.as_str()), Some("local:fixture"));
+            eprintln!("[search-sections] online result joined the same list and playing queue");
+            let first = app.demo_results().pop().unwrap();
+            let mut second = first.clone();
+            second.id = "youtube:dQw4w9WgXcQ".into();
+            for track in [&first, &second] {
+                let key = crate::cache::key(&track.id);
+                let path = app.cache.path_for(&key, "m4a");
+                std::fs::write(&path, [0; 10_000]).unwrap();
+                app.cache.finish(&key, Some(path), t);
+            }
+            app.apply(crate::app::Act::DownloadAll(std::sync::Arc::new(vec![first.clone(), first, second])));
+            app.bench_step = 3;
+        }
+        3 if app.download_progress.is_none() => {
+            let paths = crate::backend::db(&app.be).download_paths().unwrap();
+            let first = &paths["local:youtube:GFDuNIFqnjc"];
+            let second = &paths["local:youtube:dQw4w9WgXcQ"];
+            assert_ne!(first, second);
+            assert!(std::path::Path::new(first).is_file() && std::path::Path::new(second).is_file());
+            assert_eq!(paths.len(), 3);
+            eprintln!("[search-sections] batch saved both distinct tracks from cache and deduplicated the repeated entry");
+            app.demo_query("Track under test");
+            app.bench_step = 4;
+        }
+        4 if app.demo_search_sections() == (2, 0, false) => {
+            eprintln!("[search-sections] saved and online copies of the same ID occupy one row");
             std::process::exit(0);
         }
-        1 | 2 if t - app.selftest_at > 12.0 => {
+        1..=4 if t - app.selftest_at > 12.0 => {
             eprintln!("[search-sections] not observed: {:?}", app.demo_search_sections());
             std::process::exit(2);
         }
