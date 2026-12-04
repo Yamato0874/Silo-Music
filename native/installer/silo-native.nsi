@@ -47,9 +47,13 @@ Section "Silo Player Native"
   nsExec::Exec 'taskkill /IM ${EXE} /F'
   ; подождать, пока закрытая программа отпустит файл (иначе exe не заменится)
   Sleep 2000
-  SetOverwrite try
+  SetOverwrite on
   SetOutPath "$INSTDIR"
+  ClearErrors
   File "${SRC}\${EXE}"
+  IfErrors 0 +3
+    SetErrorLevel 1
+    Abort
   ; лицензия и список сторонних компонентов лежат рядом с программой
   File "..\..\LICENSE"
   File "..\THIRD_PARTY_NATIVE.md"
