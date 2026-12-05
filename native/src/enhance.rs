@@ -104,6 +104,12 @@ impl Enhancer {
         if start { let me = self.clone(); std::thread::Builder::new().name("enhance".into()).spawn(move || me.worker()).ok(); }
     }
 
+    pub fn clear_pending(&self) {
+        let mut state = self.sh.0.lock().unwrap();
+        state.wanted.clear();
+        state.queue.clear();
+    }
+
     fn worker(&self) {
         loop {
             let job = {

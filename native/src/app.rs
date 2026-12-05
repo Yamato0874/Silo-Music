@@ -1,6 +1,7 @@
 //! Состояние приложения и логика плеера (то же, что App.tsx): очередь, перемешивание, повтор, «Эхо»,
 //! сессия, настройки, оценки, тосты, диалоги, горячие клавиши, маршрутизация воспроизведения.
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -48,7 +49,10 @@ pub struct Prefs {
     /// embed — официальный плеер YouTube; ytdlp — без плеера, через yt-dlp
     pub yt_mode: String,
     pub ytdlp_path: String,
-    pub ytdlp_video: bool,
+    pub ytdlp_browser: Option<crate::ytdlp::Browser>,
+    #[serde(rename = "ytdlpVideo")]
+    pub clips_enabled: bool,
+    pub game: crate::game_mode::GamePrefs,
     /// показывать плашки с ошибками (для разработчика; обычный пользователь их не видит, всё пишется в diag.log)
     pub show_errors: bool,
     pub tray: bool,
@@ -63,16 +67,21 @@ impl Default for Prefs {
             shuffle: false, repeat: "off".into(), autoplay: true, crossfade: 0.0, gapless: true, normalize: false, eq_on: false, eq: vec![0.0; 10],
             quality: "normal".into(), theme: "amber".into(), lang: "ru".into(), volume: 0.8, onboarded: false, diversity: "balanced".into(), tastes: vec![], artists: vec![],
             show_video: false, lang_strict: true, rate: 1.0, notify: true, autostart: false, eq_auto: false,
-            yt_mode: "ytdlp".into(), ytdlp_path: String::new(), ytdlp_video: true, show_errors: false, tray: true, yt_default_v2: true, upscale: 0,
+            yt_mode: "ytdlp".into(), ytdlp_path: String::new(), ytdlp_browser: None, clips_enabled: true, game: Default::default(), show_errors: false, tray: true, yt_default_v2: true, upscale: 0,
         }
+    }
+}
+impl Prefs {
+    pub fn clips_visible(&self, game_mode: bool) -> bool {
+        self.clips_enabled && !game_mode
     }
 }
 pub fn quality_format(q: &str) -> String { match q { "low" => "mp31", "high" => "flac", _ => "mp32" }.into() }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab { Home, Search, Browse, Echo, Liked, Playlists, Downloads, History, Import, Banned, Settings, Artist }
+pub enum Tab { Home, Search, Browse, Liked, Playlists, Downloads, History, Import, Banned, Settings, Artist }
 pub const NAV: [(&str, &[(Tab, &str, &str)]); 3] = [
-    ("navListen", &[(Tab::Home, "home", "home"), (Tab::Search, "search", "search"), (Tab::Browse, "browse", "browse"), (Tab::Echo, "echo", "echo")]),
+    ("navListen", &[(Tab::Home, "home", "home"), (Tab::Search, "search", "search"), (Tab::Browse, "browse", "browse")]),
     ("navMine", &[(Tab::Liked, "liked", "heart"), (Tab::Playlists, "playlists", "playlist"), (Tab::Downloads, "downloads", "download"), (Tab::History, "history", "history")]),
     ("navMore", &[(Tab::Import, "import", "import"), (Tab::Banned, "banned", "ban"), (Tab::Settings, "settings", "settings")]),
 ];
@@ -99,6 +108,7 @@ pub enum Act {
     Info(Track),
     Copy(String, String),
     Download(Track),
+    DownloadAll(Tracks),
     AddToPl(i64, String, Track),
     RemoveFromPl(i64, Track),
     MovePl(i64, usize, usize),
@@ -112,7 +122,14 @@ pub struct Lyrics { pub id: String, pub lines: Vec<(f64, String)>, pub plain: St
 #[derive(Clone, Copy, PartialEq)]
 pub enum Route { None, Engine, Embed, Waiting }
 
+struct TrackStart {
+    id: String,
+    position: f64,
+    playing: bool,
+}
+
 pub struct SiloApp {
+    pub(crate) network: crate::network::Network,
     pub ctx: egui::Context,
     pub rt: tokio::runtime::Handle,
     pub be: Arc<Backend>,
@@ -137,6 +154,7 @@ pub struct SiloApp {
     wave_busy: bool,
     wave_retry: f64,
     pub wave_starting: bool,
+    queue_generation: u64,
     pub ratings: HashMap<String, i32>,
     pub playlists: Vec<Playlist>,
     pub blocked: Vec<String>,
@@ -146,6 +164,8 @@ pub struct SiloApp {
     pub viz: bool,
     pub stage: bool,
     pub karaoke: bool,
+    pub game_view: crate::game_mode::GameView,
+    pub island: crate::island::Island,
     pub toasts: Vec<Toast>,
     toast_id: u64,
     pub asks: Vec<Ask>,
@@ -158,10 +178,11 @@ pub struct SiloApp {
     pub token: u64,
     cur_key: String,
     preloaded: Option<(u64, String)>,
-    hold: Option<(String, f64)>,
+    pending_start: Option<TrackStart>,
     pub ps: PState,
     pub online: bool,
     last_session_save: f64,
+    session_write: Arc<std::sync::atomic::AtomicU64>,
     session_dirty: bool,
     last_prefs_check: f64,
     pub plat: crate::platform::Platform,
@@ -174,7 +195,7 @@ pub struct SiloApp {
     /// проверка версии yt-dlp уже идёт в фоне
     pub ytdlp_checking: bool,
     notified_for: String,
-    resolving: String,
+    resolving: HashSet<String>,
     embed_lyrics_for: String,
     pub demo: Option<crate::demo::Demo>,
     pub embed_pending: Option<(Track, f64)>,
@@ -201,6 +222,10 @@ pub struct SiloApp {
     /// повторы yt-dlp для трека (бот-проверка и сбои): сколько уже было, когда повторить, какие треки берём другим клиентом YouTube
     yt_retry: HashMap<String, u8>,
     yt_retry_at: Option<(String, f64)>,
+    yt_failed: Option<u64>,
+    yt_signin: HashSet<String>,
+    download_paths: HashMap<String, String>,
+    pub download_progress: Option<(usize, usize)>,
     yt_alt: HashMap<String, u8>,
 }
 
@@ -215,26 +240,32 @@ impl SiloApp {
         let prefs: Prefs = be::get_setting(&be, "prefs".into()).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
         let mut prefs = prefs;
         if !prefs.yt_default_v2 { prefs.yt_mode = "ytdlp".into(); prefs.yt_default_v2 = true; }
+        crate::ytdlp::set_browser_session(prefs.ytdlp_browser);
         let pal = Pal::get(&prefs.theme);
         pal.apply(&ctx);
-        let plat = crate::platform::Platform::new(cc, &ctx);
+        let plat = crate::platform::Platform::new(cc, &ctx, &prefs.game);
         // кэш звука и нейросеть живут в локальных данных (не в роуминге): они большие и переживают переустановку
         let local = std::env::var_os("SILO_LOCAL_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("app.silo.player.native"));
         let cache = crate::cache::Cache::new(&local.join("cache"));
+        eng.set_audio_cache(cache.clone());
         let enh = crate::enhance::Enhancer::new(local.join("ai"), rt.clone(), ctx.clone());
+        let download_paths = be::db(&be).download_paths().unwrap_or_default().into_iter()
+            .map(|(id, path)| (be::track_identity(&id).to_owned(), path)).collect();
         let mut app = SiloApp {
-            cache, enh, prefetch_at: 0.0, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_alt: HashMap::new(),
+            network: crate::network::Network::default(),
+            download_paths, download_progress: None, yt_signin: HashSet::new(),
+            cache, enh, prefetch_at: 0.0, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_failed: None, yt_alt: HashMap::new(),
             imgs: Images::new(rt.clone()),
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
             tab: Tab::Home, artist: String::new(), queue: vec![], order: vec![], pos: -1,
-            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_retry: 0.0, wave_starting: false,
+            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_retry: 0.0, wave_starting: false, queue_generation: 0,
             ratings: HashMap::new(), playlists: vec![], blocked: vec![],
-            show_q: false, show_l: false, mini: false, viz: false, stage: false, karaoke: false,
+            show_q: false, show_l: false, mini: false, viz: false, stage: false, karaoke: false, game_view: crate::game_mode::GameView::initial(), island: Default::default(),
             toasts: vec![], toast_id: 0, asks: vec![], pages: Pages::default(),
-            embed: None, embed_rect: None, video: None, lyrics: None, route: Route::None, token: 0, cur_key: String::new(), preloaded: None, hold: None,
-            ps: PState::default(), online: true, last_session_save: 0.0, session_dirty: false, last_prefs_check: 0.0, plat, dropping: false,
-            seek_drag: None, seek_pending: None, vol_drag: false, quit: false, ytdlp_ok: None, ytdlp_checking: false, notified_for: String::new(), resolving: String::new(), embed_lyrics_for: String::new(), demo: crate::demo::Demo::from_env(), embed_pending: None, bench_step: 0, selftest_at: 0.0, fresh_previews: Default::default(),
+            embed: None, embed_rect: None, video: None, lyrics: None, route: Route::None, token: 0, cur_key: String::new(), preloaded: None, pending_start: None,
+            ps: PState::default(), online: true, last_session_save: 0.0, session_write: Arc::default(), session_dirty: false, last_prefs_check: 0.0, plat, dropping: false,
+            seek_drag: None, seek_pending: None, vol_drag: false, quit: false, ytdlp_ok: None, ytdlp_checking: false, notified_for: String::new(), resolving: HashSet::new(), embed_lyrics_for: String::new(), demo: crate::demo::Demo::from_env(), embed_pending: None, bench_step: 0, selftest_at: 0.0, fresh_previews: Default::default(),
         };
         app.ratings = be::all_ratings(&app.be).unwrap_or_default();
         app.blocked = be::get_setting(&app.be, "blocked_artists".into()).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
@@ -246,7 +277,11 @@ impl SiloApp {
             let p = ss["pos"].as_i64().unwrap_or(-1);
             if !q.is_empty() && p >= 0 && (p as usize) < o.len() && o.iter().all(|i| *i < q.len()) {
                 let tr = &q[o[p as usize]];
-                app.hold = Some((tr.id.clone(), ss["at"].as_f64().unwrap_or(0.0)));
+                app.pending_start = Some(TrackStart {
+                    id: tr.id.clone(),
+                    position: ss["at"].as_f64().unwrap_or(0.0),
+                    playing: false,
+                });
                 app.queue = q; app.order = o; app.pos = p as isize;
             }
         }
@@ -259,14 +294,26 @@ impl SiloApp {
     pub fn en(&self) -> bool { self.prefs.lang == "en" }
     pub fn t(&self, k: &str) -> &'static str { tr(k, self.en()) }
 
+    pub(crate) fn toggle_network(&mut self) {
+        if self.network.active() {
+            self.network.stop();
+        } else if let Err(error) = self.network.start() {
+            self.toast(format!("{} ({error})", self.t("networkError")), ToastKind::Error);
+        }
+    }
+
     /// Запустить фоновую задачу; результат применяется к приложению в UI-потоке.
     pub fn spawn<T: Send + 'static>(&self, fut: impl std::future::Future<Output = T> + Send + 'static, done: impl FnOnce(&mut SiloApp, T) + Send + 'static) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let post = self.deferred_ui();
         self.rt.spawn(async move {
-            let r = fut.await;
-            let _ = tx.send(Box::new(move |a: &mut SiloApp| done(a, r)));
-            ctx.request_repaint();
+            let result = fut.await;
+            post(Box::new(move |app| done(app, result)));
         });
+    }
+
+    pub fn deferred_ui(&self) -> impl Fn(Job) + Send + 'static {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        move |job| { if tx.send(job).is_ok() { ctx.request_repaint(); } }
     }
     pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) { self.toast_act(text, kind, None); }
     pub fn toast_act(&mut self, text: impl Into<String>, kind: ToastKind, action: Option<(String, Job)>) {
@@ -318,6 +365,15 @@ impl SiloApp {
 
     pub fn play(&mut self, list: Vec<Track>, i: usize, keep_wave: bool) {
         if list.is_empty() { return; }
+        self.queue_generation += 1;
+        self.wave_busy = false;
+        self.wave_retry = 0.0;
+        self.pages.search_owns_queue = false;
+        self.pending_start = None;
+        self.yt_retry_at = None;
+        self.yt_retry.clear();
+        self.yt_signin.clear();
+        self.yt_alt.clear();
         if !keep_wave { self.wave = false; }
         let n = list.len();
         self.queue = list;
@@ -350,41 +406,111 @@ impl SiloApp {
         }
     }
     pub fn skip(&mut self, d: i32) {
-        let ps = self.ps;
-        if ps.dur > 0.0 && ps.pos / ps.dur < 0.8 { self.record(ps.pos / ps.dur); }
+        let ps = if !self.cur_key.is_empty() && self.ps.token == self.token {
+            self.ps
+        } else {
+            PState::default()
+        };
+        if matches!(self.route, Route::Engine | Route::Embed) && ps.dur > 0.0 && ps.pos / ps.dur < 0.8 {
+            self.record(ps.pos / ps.dur);
+        }
         if d < 0 {
-            if ps.pos > 3.0 { self.seek(0.0); } else { self.pos = (self.pos - 1).max(0); self.cur_key.clear(); }
+            if ps.pos > 3.0 {
+                self.seek(0.0);
+            } else if self.pos >= 0 {
+                self.select_queue_position((self.pos - 1).max(0));
+            }
             return;
         }
         let n = self.next_pos(true);
-        if n >= 0 { self.pos = n; self.cur_key.clear(); return; }
+        if n >= 0 {
+            self.select_queue_position(n);
+            return;
+        }
         // конец очереди волны: «Далее» не должен молчать, пока подгружается следующая порция
         if self.prefs.autoplay || self.wave { let at = self.order.len() as isize; self.wave_busy = false; self.extend_wave(Some(at)); }
     }
+    fn select_queue_position(&mut self, pos: isize) {
+        self.pending_start = None;
+        self.pos = pos;
+        self.cur_key.clear();
+        self.session_dirty = true;
+    }
+
     fn ended(&mut self) {
         self.record(1.0);
         if self.prefs.repeat == "one" { self.seek(0.0); self.set_playing(true); return; }
         let n = self.next_pos(false);
-        if n >= 0 { self.pos = n; self.cur_key.clear(); return; }
+        if n >= 0 { self.select_queue_position(n); return; }
         if self.prefs.autoplay || self.wave {
             let at = self.order.len() as isize;
             self.extend_wave(Some(at));
         }
     }
+    fn awaiting_playback(&self) -> bool {
+        self.route == Route::Waiting || (self.route == Route::None && self.yt_retry_at.is_some())
+    }
+
     pub fn toggle(&mut self) {
+        if self.retry_failed_ytdlp() { return; }
+        self.mark_session();
+        if self.awaiting_playback() {
+            let playing = !self.pending_start.as_ref().map_or(true, |intent| intent.playing);
+            self.update_pending_playback(Some(playing), None);
+            return;
+        }
         match self.route {
             Route::Embed => if self.embed_pending.is_some() { self.open_pending_embed(true); } else { let pl = self.ps.playing; if let Some(e) = self.embed.as_mut() { if pl { e.pause() } else { e.play() } } },
             Route::Engine => { self.eng.toggle(); if let Some(v) = &self.video { v.set_playing(self.eng.playing()); } }
-            _ => { if self.cur().is_some() && self.route == Route::None { self.cur_key.clear(); } }
+            Route::None if self.cur().is_some() => {
+                self.update_pending_playback(Some(true), None);
+                self.cur_key.clear();
+            }
+            Route::None | Route::Waiting => {}
         }
     }
-    pub fn set_playing(&mut self, p: bool) {
-        match self.route { Route::Embed => if p && self.embed_pending.is_some() { self.open_pending_embed(true); } else if let Some(e) = self.embed.as_mut() { if p { e.play() } else { e.pause() } }, Route::Engine => self.eng.set_playing(p), _ => {} }
+    pub fn can_retry_ytdlp(&self) -> bool {
+        self.yt_failed == Some(self.token) && self.route == Route::None && !self.cur_key.is_empty()
     }
+    pub fn retry_failed_ytdlp(&mut self) -> bool {
+        if !self.can_retry_ytdlp() { return false; }
+        self.yt_failed = None;
+        self.cur_key.clear();
+        self.ctx.request_repaint();
+        true
+    }
+    pub fn is_retrying_ytdlp(&self) -> bool {
+        self.route == Route::None && self.yt_retry_at.is_some()
+    }
+
+    pub fn set_playing(&mut self, p: bool) {
+        self.mark_session();
+        if self.awaiting_playback() {
+            self.update_pending_playback(Some(p), None);
+            return;
+        }
+        match self.route {
+            Route::Embed => if p && self.embed_pending.is_some() { self.open_pending_embed(true); } else if let Some(e) = self.embed.as_mut() { if p { e.play() } else { e.pause() } },
+            Route::Engine => self.eng.set_playing(p),
+            Route::None if p && self.cur().is_some() => {
+                self.update_pending_playback(Some(true), None);
+                self.cur_key.clear();
+            }
+            _ => {}
+        }
+    }
+    fn update_pending_playback(&mut self, playing: Option<bool>, position: Option<f64>) {
+        let Some(id) = self.cur().map(|track| track.id.clone()) else { return };
+        let intent = self.pending_start.get_or_insert(TrackStart { id, position: 0.0, playing: true });
+        if let Some(playing) = playing { intent.playing = playing; }
+        if let Some(position) = position { intent.position = position; }
+    }
+
     pub fn seek(&mut self, sec: f64) {
+        self.mark_session();
         let now = self.ctx.input(|i| i.time);
         self.seek_pending = Some((sec, now + 2.5));
-        match self.route { Route::Embed => if let Some(p) = self.embed_pending.as_mut() { p.1 = sec; } else if let Some(e) = self.embed.as_mut() { e.seek(sec) }, Route::Engine => self.eng.seek(sec), _ => {} }
+        match self.route { Route::Embed => if let Some(p) = self.embed_pending.as_mut() { p.1 = sec; } else if let Some(e) = self.embed.as_mut() { e.seek(sec) }, Route::Engine => self.eng.seek(sec), Route::Waiting | Route::None if self.awaiting_playback() => self.update_pending_playback(None, Some(sec)), _ => {} }
         if let Some(v) = &self.video { v.seek(sec); }
         self.ps.pos = sec;
     }
@@ -442,24 +568,29 @@ impl SiloApp {
         async move { be::echo_mix(&b, 0, af, tags, lang, div, arts, strict).await }
     }
     pub fn start_wave(&mut self, seed: Option<Vec<String>>, artists: Option<Vec<SeedArtist>>) {
-        self.wave_seed = seed.clone();
-        self.wave_artists = artists.clone();
+        if self.wave_starting { return; }
+        let generation = self.queue_generation;
         let tastes = seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
-        let arts = artists.unwrap_or_else(|| if seed.is_some() { vec![] } else { self.prefs.artists.clone() });
+        let arts = artists.clone().unwrap_or_else(|| if seed.is_some() { vec![] } else { self.prefs.artists.clone() });
         self.wave_starting = true;
         let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
         let t0 = std::time::Instant::now();
         self.spawn(f, move |a, r| {
             a.wave_starting = false;
+            if a.queue_generation != generation { return; }
             diag(&format!("волна собрана за {:.1} с: {} треков", t0.elapsed().as_secs_f64(), r.as_ref().map(|o| o.tracks.len()).unwrap_or(0)));
             match r {
-                Ok(o) if !o.tracks.is_empty() => { a.wave = true; a.play(o.tracks, 0, true); }
+                Ok(o) if !o.tracks.is_empty() => {
+                    a.wave_seed = seed;
+                    a.wave_artists = artists;
+                    a.wave = true;
+                    a.play(o.tracks, 0, true);
+                }
                 Ok(_) => a.err(a.t("echoEmpty")),
                 Err(e) => a.err(e),
             }
         });
     }
-    pub fn stop_wave(&mut self) { self.wave = false; }
     pub fn radio(&mut self, t: &Track) {
         let arts = if t.artist.is_empty() { None } else { Some(vec![SeedArtist { name: t.artist.clone(), tags: t.tags.iter().take(3).cloned().collect() }]) };
         self.start_wave(Some(self.prefs.tastes.clone()), arts);
@@ -468,10 +599,12 @@ impl SiloApp {
     fn extend_wave(&mut self, then_pos: Option<isize>) {
         if self.wave_busy { return; }
         self.wave_busy = true;
+        let generation = self.queue_generation;
         let tastes = self.wave_seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
         let arts = self.wave_artists.clone().unwrap_or_else(|| if self.wave_seed.is_some() { vec![] } else { self.prefs.artists.clone() });
         let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
         self.spawn(f, move |a, r| {
+            if a.queue_generation != generation { return; }
             a.wave_busy = false;
             match r {
                 Ok(o) => {
@@ -492,7 +625,11 @@ impl SiloApp {
 
     pub fn apply(&mut self, act: Act) {
         match act {
-            Act::Play(l, i) => self.play(l.to_vec(), i, false),
+            Act::Play(l, i) => {
+                let from_search = self.tab == Tab::Search && self.pages.res.as_ref().is_some_and(|result| Arc::ptr_eq(result, &l));
+                self.play(l.to_vec(), i, false);
+                self.pages.search_owns_queue = from_search;
+            }
             Act::PlayNext(t) => { self.enqueue(t, true); self.toast(self.t("addedNext"), ToastKind::Ok); }
             Act::AddQueue(t) => { self.enqueue(t, false); self.toast(self.t("addedQueue"), ToastKind::Ok); }
             Act::Radio(t) => self.radio(&t),
@@ -500,17 +637,8 @@ impl SiloApp {
             Act::Artist(n) => { self.artist = n; self.tab = Tab::Artist; self.pages.artist_for.clear(); }
             Act::Info(t) => self.asks.push(Ask::Info(t)),
             Act::Copy(s, msg) => { self.ctx.copy_text(s); self.toast(msg, ToastKind::Ok); }
-            Act::Download(t) => {
-                self.toast(format!("{}: {}", self.t("downloading"), t.name), ToastKind::Info);
-                let b = self.be.clone();
-                let name = t.name.clone();
-                // YouTube-треки скачиваются через библиотеку yt-dlp, остальные (Jamendo и т. п.) обычным способом
-                let exe = if t.source == "youtube" { self.ytdlp_exe() } else { None };
-                self.spawn(async move { match exe { Some(exe) => be::download_youtube(&b, exe, t).await, None => be::download_track(&b, t).await } }, move |a, r| match r {
-                    Ok(_) => { a.toast(format!("{}: {name}", a.t("downloaded")), ToastKind::Ok); a.pages_reset_downloads(); }
-                    Err(e) => { diag(&e); a.toast(format!("Не удалось скачать: {name}"), ToastKind::Error); }
-                });
-            }
+            Act::Download(t) => self.start_downloads(vec![t]),
+            Act::DownloadAll(tracks) => self.start_downloads(tracks.to_vec()),
             Act::AddToPl(id, name, t) => {
                 let b = self.be.clone();
                 self.spawn(async move { be::add_to_playlist(&b, id, t) }, move |a, r| match r { Ok(_) => { a.refresh_playlists(); a.toast(format!("{} «{name}»", a.t("addedTo")), ToastKind::Ok); } Err(e) => a.err(e) });
@@ -550,7 +678,7 @@ impl SiloApp {
     pub fn ytdlp_exe(&self) -> Option<String> {
         if self.prefs.yt_mode != "ytdlp" { return None; }
         // поиск файла — раз в несколько секунд, а не каждый кадр
-        thread_local! { static C: std::cell::RefCell<(f64, String, Option<String>)> = Default::default(); }
+        thread_local! { static C: std::cell::RefCell<(f64, String, Option<String>)> = const { std::cell::RefCell::new((f64::NEG_INFINITY, String::new(), None)) }; }
         let now = self.ctx.input(|i| i.time);
         C.with(|c| {
             let mut c = c.borrow_mut();
@@ -558,18 +686,83 @@ impl SiloApp {
             c.2.clone()
         })
     }
+    fn downloaded_file(&self, track: &Track) -> Option<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(self.download_paths.get(be::track_identity(&track.id))?);
+        path.is_file().then_some(path)
+    }
+
+    fn start_downloads(&mut self, tracks: Vec<Track>) {
+        if self.download_progress.is_some() { self.toast(self.t("downloadsRunning"), ToastKind::Info); return; }
+        let mut seen = HashSet::new();
+        let tracks: Vec<_> = tracks.into_iter().filter(|track| be::can_download(track)
+            && seen.insert(be::track_identity(&track.id).to_owned())).collect();
+        let total = tracks.len();
+        if total == 0 { return; }
+        self.download_progress = Some((0, total));
+        let (backend, cache, existing) = (self.be.clone(), self.cache.clone(), self.download_paths.clone());
+        let exe = self.ytdlp_exe();
+        let progress = self.deferred_ui();
+        self.toast(self.t("downloadsRunning"), ToastKind::Info);
+        self.spawn(async move {
+            let (mut saved, mut skipped, mut failed) = (0, 0, 0);
+            let mut youtube_signin_required = false;
+            for (index, track) in tracks.into_iter().enumerate() {
+                let id = be::track_identity(&track.id).to_owned();
+                let path = if existing.get(&id).is_some_and(|path| std::path::Path::new(path).is_file()) {
+                    skipped += 1;
+                    None
+                } else {
+                    let result = if track.source == "youtube" {
+                        let cached = cache.orig(&crate::cache::key(&id));
+                        if youtube_signin_required && cached.is_none() {
+                            Err("YouTube требует вход".into())
+                        } else {
+                            let downloader = if youtube_signin_required { None } else { exe.clone() };
+                            be::download_youtube(&backend, downloader, track, cached).await
+                        }
+                    } else { be::download_track(&backend, track).await };
+                    match result {
+                        Ok(path) => { saved += 1; Some(path) }
+                        Err(error) => {
+                            failed += 1;
+                            youtube_signin_required |= crate::ytdlp::requires_youtube_signin(&error);
+                            diag(&format!("Загрузка {id}: {error}"));
+                            None
+                        }
+                    }
+                };
+                progress(Box::new(move |app| {
+                    app.download_progress = Some((index + 1, total));
+                    if let Some(path) = path {
+                        app.download_paths.insert(id, path);
+                        app.pages_reset_downloads();
+                    }
+                }));
+            }
+            (saved, skipped, failed, youtube_signin_required)
+        }, move |app, (saved, skipped, failed, youtube_signin_required)| {
+            app.download_progress = None;
+            let mut text = if app.en() { format!("Downloaded {saved} · already saved {skipped} · failed {failed}") }
+                       else { format!("Скачано {saved} · уже было {skipped} · ошибок {failed}") };
+            if youtube_signin_required { text.push_str(if app.en() { " · YouTube requires sign-in" } else { " · YouTube требует вход" }); }
+            app.toast(text, if failed == 0 { ToastKind::Ok } else { ToastKind::Error });
+        });
+    }
+
     /// Файл с оригиналом трека для улучшения: свой локальный файл или скачанный в кэш.
     fn orig_file(&self, t: &Track) -> Option<std::path::PathBuf> {
         if t.source == "local" { let p = std::path::PathBuf::from(&t.audio); return p.is_file().then_some(p); }
+        if let Some(path) = self.downloaded_file(t) { return Some(path); }
         self.cache.orig(&crate::cache::key(&t.id))
     }
     /// Как играть трек: улучшенный файл из кэша, скачанный оригинал, поток или встроенный официальный плеер. Второе значение: звучит улучшенная версия.
     fn src_for(&self, t: &Track) -> Option<(Src, bool)> {
         let key = crate::cache::key(&t.id);
         let file = |p: std::path::PathBuf| Src::File(p.to_string_lossy().to_string());
-        let embed_only = t.source == "soundcloud" || (t.source == "youtube" && (self.ytdlp_exe().is_none() || self.force_embed.contains(&t.id)));
+        let embed_only = t.source == "soundcloud" || (t.source == "youtube" && (self.prefs.yt_mode != "ytdlp" || self.force_embed.contains(&t.id)));
         if !embed_only {
             if self.prefs.upscale == 2 && self.enh.ready() { if let Some(p) = self.cache.enhanced(&key) { return Some((file(p), true)); } }
+            if let Some(p) = self.downloaded_file(t) { return Some((file(p), false)); }
             if t.source != "local" { if let Some(p) = self.cache.orig(&key) { return Some((file(p), false)); } }
         }
         match t.source.as_str() {
@@ -582,22 +775,12 @@ impl SiloApp {
         }
     }
 
-    /// Скачать трек в кэш заранее (YouTube через yt-dlp или прямой адрес), если его там ещё нет.
+    /// Скачать трек с прямым адресом в кэш заранее.
     fn ensure_cached(&mut self, t: &Track, now: f64) {
         let key = crate::cache::key(&t.id);
-        if matches!(t.source.as_str(), "local" | "soundcloud" | "deezer") || self.cache.orig(&key).is_some() { return; }
+        if matches!(t.source.as_str(), "local" | "soundcloud" | "deezer") || self.downloaded_file(t).is_some() || self.cache.orig(&key).is_some() { return; }
         let (cache, ctx) = (self.cache.clone(), self.ctx.clone());
-        if t.source == "youtube" {
-            let Some(exe) = self.ytdlp_exe() else { return };
-            if !cache.begin(&key, now) { return; }
-            let vid = t.id.trim_start_matches("youtube:").to_string();
-            self.rt.spawn_blocking(move || {
-                let (tmp, dst) = (cache.tmp_for(&key, "m4a"), cache.path_for(&key, "m4a"));
-                let r = crate::ytdlp::audio_file(&exe, &vid, &tmp).and_then(|_| std::fs::rename(&tmp, &dst).map_err(|e| e.to_string()));
-                cache.finish(&key, r.is_ok().then_some(dst), now);
-                ctx.request_repaint();
-            });
-        } else if t.audio.starts_with("http") {
+        if t.audio.starts_with("http") {
             if !cache.begin(&key, now) { return; }
             let url = t.audio.clone();
             self.rt.spawn(async move {
@@ -614,21 +797,25 @@ impl SiloApp {
     fn prefetch_tick(&mut self, now: f64) {
         if now - self.prefetch_at < 1.0 { return; }
         self.prefetch_at = now;
-        if self.pos < 0 || self.queue.is_empty() { return; }
+        if self.pos < 0 || self.queue.is_empty() || !self.ps.playing || self.ps.buffering || self.ps.pos < 1.0 { return; }
         let p = self.pos as usize;
-        let ahead: Vec<Track> = (1..=3).filter_map(|k| self.order.get(p + k).and_then(|i| self.queue.get(*i)).cloned()).collect();
+        let ahead: Vec<Track> = (1..=if self.game_view.hides_window() { 1 } else { 3 }).filter_map(|k| self.order.get(p + k).and_then(|i| self.queue.get(*i)).cloned()).collect();
         let mut keep: HashSet<String> = ahead.iter().map(|t| crate::cache::key(&t.id)).collect();
         if let Some(c) = self.cur() { keep.insert(crate::cache::key(&c.id)); }
-        for t in &ahead { self.ensure_cached(t, now); }
-        if self.prefs.upscale == 2 && self.enh.ready() {
+        for t in &ahead {
+            if t.source != "youtube" { self.ensure_cached(t, now); }
+        }
+        if !self.game_view.hides_window() && self.prefs.upscale == 2 && self.enh.ready() && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed) {
             let jobs: Vec<crate::enhance::EJob> = ahead.iter().filter_map(|t| {
                 let k = crate::cache::key(&t.id);
                 Some(crate::enhance::EJob { orig: self.orig_file(t)?, out: self.cache.enhanced_path(&k), key: k, secs: t.duration as f64 })
             }).collect();
             self.enh.want(jobs);
         }
-        if now - self.trim_at > 60.0 {
+        if !self.game_view.hides_window() && now - self.trim_at > 60.0 {
             self.trim_at = now;
+            let mut keep: HashSet<_> = ahead.iter().map(|t| crate::cache::key(&t.id)).collect();
+            if let Some(c) = self.cur() { keep.insert(crate::cache::key(&c.id)); }
             let c = self.cache.clone();
             self.rt.spawn_blocking(move || { c.trim(false, 1_500_000_000, &keep); c.trim(true, 2_500_000_000, &keep); });
         }
@@ -636,79 +823,148 @@ impl SiloApp {
 
     /// Каждый кадр: смена трека, подбор YouTube для Deezer, предзагрузка, события движка, состояние.
     pub fn tick(&mut self) {
+        if let Err(error) = self.network.poll() {
+            self.network.stop();
+            self.toast(format!("{} ({error})", self.t("networkError")), ToastKind::Error);
+        }
         // раз в сутки тихо обновляем свой yt-dlp (YouTube часто меняется, старая версия перестаёт работать)
-        if self.prefs.yt_mode == "ytdlp" { if let Some(exe) = self.ytdlp_exe() { crate::ytdlp::auto_update(&self.rt, exe); } crate::ytdlp::start_pot(); }
+        if self.prefs.yt_mode == "ytdlp" {
+            if !self.game_view.hides_window() {
+                if let Some(exe) = self.ytdlp_exe() { crate::ytdlp::auto_update(&self.rt, exe); }
+            }
+            crate::ytdlp::start_pot(&self.rt);
+        }
         // yt-dlp не найден: один раз скачиваем официальный и сверяем контрольную сумму
         if self.prefs.yt_mode == "ytdlp" && !crate::ytdlp::download_attempted() && self.ytdlp_exe().is_none() { crate::ytdlp::start_download(&self.rt); }
         // «Средний» нельзя держать включённым без установленной нейросети
         if self.prefs.upscale == 2 && matches!(self.enh.state(), crate::enhance::Install::Missing | crate::enhance::Install::Failed(_)) { self.prefs.upscale = 1; }
         // режим yt-dlp: ядро ходит в YouTube только через yt-dlp, без ключа и квоты
         *be::YTDLP.lock().unwrap() = (self.prefs.yt_mode == "ytdlp").then(|| self.ytdlp_exe().unwrap_or_default());
-        while let Ok(j) = self.rx.try_recv() { j(self); }
+        let started_jobs = std::time::Instant::now();
+        while let Ok(job) = self.rx.try_recv() {
+            job(self);
+            if started_jobs.elapsed() >= std::time::Duration::from_millis(4) {
+                self.ctx.request_repaint();
+                break;
+            }
+        }
         if let Some(e) = self.embed.as_mut() { e.pump(); }
         let now = self.ctx.input(|i| i.time);
         // события движка
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
-                Event::Ended(t) if t == self.token && self.route == Route::Engine => self.ended(),
-                Event::Advanced(t) if Some(t) == self.preloaded.as_ref().map(|x| x.0) => {
-                    // gapless/кроссфейд: следующий трек уже звучит
-                    self.record(1.0);
+                Event::YtdlpStarted(t, elapsed) => {
+                    diag(&format!("yt-dlp запуск #{t}: первый аудиокадр {} мс", elapsed.as_millis()));
+                    if t == self.token {
+                        if let Some(id) = self.cur().map(|track| track.id.clone()) {
+                            self.yt_signin.remove(&id);
+                            self.yt_retry.remove(&id);
+                            self.yt_alt.remove(&id);
+                        }
+                    }
+                }
+                Event::Ended(t) if t == self.token && self.route == Route::Engine && !self.cur_key.is_empty() => self.ended(),
+                Event::Advanced(t) if !self.cur_key.is_empty() && Some(t) == self.preloaded.as_ref().map(|x| x.0) => {
+                    let (_, prepared_id) = self.preloaded.take().unwrap();
                     let n = self.next_pos(false);
-                    if n >= 0 { self.pos = n; }
+                    if n < 0 {
+                        self.eng.stop();
+                        self.route = Route::None;
+                        self.ended();
+                        continue;
+                    }
+                    self.record(1.0);
+                    self.select_queue_position(n);
+                    // The queue may have changed after the output thread selected its next deck.
+                    if !self.cur().is_some_and(|track| track.id == prepared_id) {
+                        self.eng.stop();
+                        self.route = Route::None;
+                        continue;
+                    }
                     self.token = t;
-                    self.cur_key = format!("{}#{}", self.cur().map(|c| c.id.clone()).unwrap_or_default(), self.pos);
+                    self.cur_key = format!("{prepared_id}#{}", self.pos);
                     self.cur_enhanced = self.preloaded_enh;
                     self.last_src = if self.cur_enhanced { "улучшенный файл (предзагрузка)".into() } else { "предзагрузка".into() };
-                    self.preloaded = None;
                     self.apply_engine_prefs();
                     self.on_track_changed();
                 }
-                Event::Error(t, m) if t == self.token => {
+                Event::Error(t, m) if t == self.token && self.route == Route::Engine && !self.cur_key.is_empty() => {
                     let cur = self.cur().cloned();
                     let yt = cur.as_ref().filter(|c| c.source == "youtube" && self.ytdlp_exe().is_some() && !self.force_embed.contains(&c.id));
                     let now = self.ctx.input(|i| i.time);
+                    let playing = self.eng.playing();
+                    self.eng.stop();
+                    self.preloaded = None;
+                    self.route = Route::None;
                     if let Some(c) = yt {
-                        // yt-dlp не отдал звук: повторяем тем же yt-dlp (второй раз другим клиентом YouTube), официальный плеер не включаем
+                        self.download_paths.remove(be::track_identity(&c.id));
                         if let Some(p) = self.cache.orig(&crate::cache::key(&c.id)) { let _ = std::fs::remove_file(p); }
-                        let bot = m.contains("not a bot") || m.contains("Sign in to confirm");
                         let n = *self.yt_retry.get(&c.id).unwrap_or(&0);
                         diag(&format!("yt-dlp не отдал звук ({}, попытка {}): {m}", c.id, n + 1));
-                        if n < if bot { 3 } else { 2 } {
+                        if crate::ytdlp::requires_youtube_signin(&m) { self.yt_signin.insert(c.id.clone()); }
+                        if n < 2 && !self.yt_signin.contains(&c.id) {
+                            self.pending_start = Some(TrackStart { id: c.id.clone(), position: 0.0, playing });
                             self.yt_retry.insert(c.id.clone(), n + 1);
                             self.yt_alt.insert(c.id.clone(), n + 1);
                             self.yt_retry_at = Some((c.id.clone(), now + if n == 0 { 0.3 } else { 1.5 * n as f64 }));
                         } else {
-                            // не вышло за несколько попыток: тихо идём к следующему треку
                             self.yt_retry.remove(&c.id);
-                            self.ended();
+                            self.yt_alt.remove(&c.id);
+                            self.yt_failed = Some(t);
+                            if self.yt_signin.remove(&c.id) && crate::ytdlp::browser_session().is_none() {
+                                self.toast_act(self.t("ytDlpSignin"), ToastKind::Error,
+                                    Some((self.t("ytDlpBrowser").into(), Box::new(|app| app.open_settings_tab("yt")))));
+                            } else {
+                                self.toast(format!("{}: {m}", self.t("ytDlpFail")), ToastKind::Error);
+                            }
                         }
-                        self.preloaded = None;
                     } else {
                         self.err(format!("{}: {m}", cur.as_ref().map(|c| c.name.clone()).unwrap_or_default()));
-                        if cur.as_ref().is_some_and(|c| c.source == "youtube") { self.ended(); }
                     }
+                }
+                Event::Error(t, _) if Some(t) == self.preloaded.as_ref().map(|p| p.0) => {
+                    // Record the failed preload until the track is explicitly opened or replaced.
+                    // Otherwise every UI tick would restart a decoder for the same bad cache entry.
+                    self.eng.cancel_preload();
                 }
                 _ => {}
             }
         }
         // отложенный повтор yt-dlp для текущего трека
-        if let Some((id, at)) = self.yt_retry_at.clone() { if now >= at { self.yt_retry_at = None; if self.cur().is_some_and(|c| c.id == id) { self.cur_key.clear(); } } }
-        // смена текущего трека
-        let key = self.cur().map(|c| format!("{}#{}", c.id, self.pos)).unwrap_or_default();
-        if key != self.cur_key {
-            self.cur_key = key;
-            self.start_current();
+        if let Some((id, at)) = self.yt_retry_at.clone() {
+            if self.cur_key.is_empty() || !self.cur().is_some_and(|c| c.id == id) {
+                self.yt_retry_at = None;
+                self.yt_retry.remove(&id);
+                self.yt_signin.remove(&id);
+                self.yt_alt.remove(&id);
+            } else if now >= at {
+                self.yt_retry_at = None;
+                self.cur_key.clear();
+            } else {
+                self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(at - now));
+            }
         }
+        self.sync_current_track();
         // состояние воспроизведения
         let mut st = match self.route {
             Route::Engine => self.eng.state(),
             Route::Embed => match (&self.embed_pending, &self.embed) {
-                (Some((t, at)), _) => PState { playing: false, pos: *at, dur: t.duration as f64, token: self.token },
-                (None, Some(e)) => { let s = e.st.lock().unwrap(); PState { playing: s.playing, pos: s.pos, dur: s.dur, token: self.token } }
+                (Some((t, at)), _) => PState { playing: false, started: false, buffering: false, pos: *at, dur: t.duration as f64, token: self.token },
+                (None, Some(e)) => { let s = e.st.lock().unwrap(); PState { playing: s.playing, started: s.ready, buffering: false, pos: s.pos, dur: s.dur, token: self.token } }
                 _ => PState::default(),
             },
-            _ => PState::default(),
+            Route::Waiting | Route::None if self.awaiting_playback() => {
+                let waiting = self.pending_start.as_ref();
+                let playing = waiting.map_or(true, |intent| intent.playing);
+                PState {
+                    playing,
+                    started: false, buffering: playing,
+                    pos: waiting.map_or(0.0, |intent| intent.position),
+                    dur: 0.0,
+                    token: self.token,
+                }
+            }
+            Route::None | Route::Waiting => PState::default(),
         };
         if st.dur <= 0.0 { st.dur = self.cur().map(|c| c.duration as f64).unwrap_or(0.0); }
         if let Some((at, until)) = self.seek_pending { if (st.pos - at).abs() < 1.5 || now > until { self.seek_pending = None; } else { st.pos = at; } }
@@ -721,21 +977,24 @@ impl SiloApp {
         // два следующих трека готовим заранее (скачивание, «Средний» апскейл)
         self.prefetch_tick(now);
         // предзагрузка следующего (gapless и кроссфейд)
-        if self.route == Route::Engine && (self.prefs.gapless || self.prefs.crossfade > 0.0) {
+        if self.route == Route::Engine {
             if let Some(n) = self.next_track().cloned() {
-                let ok = n.source != "deezer" || n.kind == "preview";
+                let ok = (self.prefs.gapless || self.prefs.crossfade > 0.0 || n.source == "youtube") && (n.source != "deezer" || n.kind == "preview");
                 if let (true, Some((src, enh))) = (ok, self.src_for(&n)) {
-                    // YouTube без файла: ждём, пока подготовка его скачает, и не запускаем второй yt-dlp
-                    let waiting = matches!(src, Src::Ytdlp(..)) && self.cache.is_inflight(&crate::cache::key(&n.id));
+                    // Дека продолжает читать тот же поток при переходе к следующему треку.
+                    let waiting = matches!(src, Src::Ytdlp(..)) && (!self.ps.started || !self.ps.playing
+                        || self.ps.pos < 1.0 || self.download_progress.is_some());
                     let same = self.preloaded.as_ref().is_some_and(|p| p.1 == n.id);
                     // улучшенная версия появилась после предзагрузки оригинала: заменяем
                     let upgrade = same && enh && !self.preloaded_enh;
                     if !waiting && (!same || upgrade) {
-                        self.preload_gen += 1;
-                        let tok = self.token + 1_000_000 + self.preload_gen;
-                        self.eng.preload(tok, src, n.duration as f64, self.prefs.rate.max(0.25));
-                        self.preloaded = Some((tok, n.id.clone()));
-                        self.preloaded_enh = enh;
+                        let generation = self.preload_gen + 1;
+                        let tok = self.token + 1_000_000 + generation;
+                        if self.eng.preload(tok, src, n.duration as f64, self.prefs.rate.max(0.25)) {
+                            self.preload_gen = generation;
+                            self.preloaded = Some((tok, n.id.clone()));
+                            self.preloaded_enh = enh;
+                        }
                     }
                 }
             }
@@ -743,7 +1002,12 @@ impl SiloApp {
         // «Эхо»: когда впереди меньше 6 треков, заранее подгружаем следующую порцию
         if self.wave && self.pos >= 0 && (self.order.len() as isize - self.pos - 1) < 6 && !self.wave_busy && now > self.wave_retry { self.extend_wave(None); }
         // сессия и настройки
-        if self.session_dirty && now - self.last_session_save > 0.5 || now - self.last_session_save > 10.0 { self.save_session(); }
+        let since_save = now - self.last_session_save;
+        if self.session_dirty && (self.quit || since_save >= 0.5) || since_save > 10.0 {
+            self.save_session();
+        } else if self.session_dirty {
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.5 - since_save));
+        }
         if now - self.last_prefs_check > 0.4 {
             self.last_prefs_check = now;
             let s = serde_json::to_string(&self.prefs).unwrap_or_default();
@@ -761,44 +1025,76 @@ impl SiloApp {
         self.toasts.retain(|t| t.until > now);
         // видео: включено/выключено
         self.sync_video();
-        if self.ps.playing { crate::widgets::repaint(&self.ctx, 500); }
+        if self.ps.playing {
+            if self.game_view.hides_window() && self.route == Route::Engine {
+                // Buffering and automatic transitions already wake the UI from the audio thread.
+                // Keep the first prefetch prompt, then sample position at the SMTC cadence.
+                let seconds = if self.ps.pos < 1.0 && !self.ps.buffering {
+                    (1.0 - self.ps.pos + 0.05).clamp(0.05, 2.0)
+                } else {
+                    2.0
+                };
+                self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(seconds));
+            } else {
+                crate::widgets::repaint(&self.ctx, 500);
+            }
+        }
     }
 
-    fn save_session(&mut self) {
+    pub(crate) fn save_session(&mut self) {
         self.last_session_save = self.ctx.input(|i| i.time);
         self.session_dirty = false;
         if self.queue.is_empty() { return; }
-        let q: Vec<&Track> = self.queue.iter().take(500).collect();
+        let q: Vec<Track> = self.queue.iter().take(500).cloned().collect();
         let o: Vec<usize> = self.order.iter().copied().filter(|i| *i < 500).collect();
-        let v = serde_json::json!({ "queue": q, "order": o, "pos": self.pos, "at": self.ps.pos });
-        let _ = be::set_setting(&self.be, "session".into(), v.to_string());
+        let (backend, pending, pos, at) = (self.be.clone(), self.session_write.clone(), self.pos, self.ps.pos);
+        let generation = pending.fetch_add(1, Relaxed) + 1;
+        self.rt.spawn_blocking(move || {
+            let value = serde_json::json!({ "queue": q, "order": o, "pos": pos, "at": at }).to_string();
+            let db = be::db(&backend);
+            if pending.load(Relaxed) == generation { let _ = db.set_setting("session", &value); }
+        });
+    }
+
+    pub fn sync_current_track(&mut self) {
+        let key = self.cur().map(|c| format!("{}#{}", c.id, self.pos)).unwrap_or_default();
+        if key != self.cur_key {
+            self.cur_key = key;
+            self.start_current();
+        }
     }
 
     fn start_current(&mut self) {
+        self.yt_failed = None;
         let Some(tr) = self.cur().cloned() else {
             self.eng.stop(); self.close_embed(); self.route = Route::None; return;
         };
-        let hold = self.hold.take().filter(|h| h.0 == tr.id);
-        let (start, autoplay) = match &hold { Some(h) => (h.1, false), None => (0.0, true) };
+        let pending_start = self.pending_start.take().filter(|intent| intent.id == tr.id);
+        let (start, autoplay) = pending_start.as_ref().map_or((0.0, true), |intent| (intent.position, intent.playing));
         self.seek_pending = None;
         // трек Deezer: видео YouTube ищется только сейчас (один поиск, повторно — из кэша в базе)
         if tr.source == "deezer" && tr.kind != "preview" {
             self.eng.stop(); self.close_embed(); self.route = Route::Waiting;
-            if self.resolving == tr.id { return; }
-            self.resolving = tr.id.clone();
-            let b = self.be.clone();
+            self.pending_start = pending_start;
             let id = tr.id.clone();
-            if let Some(h) = hold { self.hold = Some(h); }
+            if !self.resolving.insert(id.clone()) { return; }
+            let b = self.be.clone();
             self.spawn(async move { be::resolve_track(&b, tr).await }, move |a, r| {
-                a.resolving.clear();
+                a.resolving.remove(&id);
+                let is_current = a.cur().is_some_and(|track| track.id == id);
                 match r {
                     Ok(t) => {
-                        if t.kind == "preview" { a.err(a.t("previewOnly")); }
-                        if let Some(h) = a.hold.as_mut() { if h.0 == id { h.0 = t.id.clone(); } }
+                        if is_current {
+                            if t.kind == "preview" { a.err(a.t("previewOnly")); }
+                            if let Some(intent) = a.pending_start.as_mut().filter(|intent| intent.id == id) {
+                                intent.id.clone_from(&t.id);
+                            }
+                            a.cur_key.clear();
+                        }
                         for x in a.queue.iter_mut() { if x.id == id { *x = t.clone(); } }
-                        a.cur_key.clear();
                     }
-                    Err(e) => a.err(e),
+                    Err(e) if is_current => { a.route = Route::None; a.err(e); }
+                    Err(_) => {}
                 }
             });
             return;
@@ -808,14 +1104,16 @@ impl SiloApp {
             self.eng.stop(); self.close_embed(); self.route = Route::Waiting;
             let id = tr.id.clone();
             let num = id.trim_start_matches("deezer:").to_string();
-            if let Some(h) = hold { self.hold = Some(h); }
+            self.pending_start = pending_start;
+            if !self.resolving.insert(id.clone()) { return; }
             self.spawn(async move {
                 let v: serde_json::Value = silo_core::http().get(format!("https://api.deezer.com/track/{num}")).send().await.ok()?.json().await.ok()?;
                 v["preview"].as_str().filter(|x| !x.is_empty()).map(String::from)
             }, move |a, r| {
+                a.resolving.remove(&id);
                 a.fresh_previews.insert(id.clone());
                 if let Some(u) = r { for x in a.queue.iter_mut() { if x.id == id { x.audio = u.clone(); } } }
-                a.cur_key.clear();
+                if a.cur().is_some_and(|track| track.id == id) { a.cur_key.clear(); }
             });
             return;
         }
@@ -834,6 +1132,12 @@ impl SiloApp {
                 self.eng.play(tok, src, tr.duration as f64, start, autoplay, speed);
                 self.route = Route::Engine;
             }
+            None if tr.source == "youtube" && self.prefs.yt_mode == "ytdlp" && !self.force_embed.contains(&tr.id) => {
+                self.eng.stop();
+                self.close_embed();
+                self.route = Route::None;
+                self.toast(self.t("ytDlpMissing"), ToastKind::Error);
+            }
             None if tr.source == "youtube" || tr.source == "soundcloud" => {
                 self.eng.stop();
                 self.route = Route::Embed;
@@ -849,6 +1153,7 @@ impl SiloApp {
 
     /// Заголовок окна, уведомление, системная плашка, эквалайзер под жанр, текст песни.
     fn on_track_changed(&mut self) {
+        self.mark_session();
         let Some(c) = self.cur().cloned() else { return };
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — {}", c.name, c.artist)));
         self.plat.set_metadata(&c);
@@ -857,7 +1162,7 @@ impl SiloApp {
         if false && self.prefs.eq_auto {
             for tg in &c.tags { if let Some(n) = crate::taste::search(tg, 1).first() { if let Some(eq) = crate::taste::eq_of(&n.id) { self.prefs.eq = eq.iter().map(|x| *x as f32).collect(); break; } } }
         }
-        if self.show_l || self.karaoke { self.load_lyrics(); }
+        if self.show_l || (self.karaoke && !self.game_view.hides_window()) { self.load_lyrics(); }
     }
 
     pub fn load_lyrics(&mut self) {
@@ -887,7 +1192,6 @@ impl SiloApp {
             if tr.source == "youtube" { e.load_youtube(tr.id.trim_start_matches("youtube:"), start, autoplay, vol); e.rate(speed); }
             else { e.load_soundcloud(&tr.url, vol); }
         }
-        self.embed_rect = None;
         self.embed_lyrics_for.clear();
     }
     pub fn ensure_embed(&mut self) {
@@ -906,18 +1210,24 @@ impl SiloApp {
     /// Караоке в режиме официального плеера: строки передаются странице плеера.
     pub fn sync_embed_lyrics(&mut self) {
         if self.embed.is_none() { return; }
-        let key = format!("{}:{}:{}", self.lyrics.as_ref().map(|l| l.id.as_str()).unwrap_or(""), self.karaoke, self.lyrics.as_ref().map(|l| l.loading).unwrap_or(true));
+        let on = self.karaoke && self.stage && !self.mini && self.prefs.clips_visible(self.game_view.hides_window());
+        let key = format!("{}:{on}:{}", self.lyrics.as_ref().map(|l| l.id.as_str()).unwrap_or(""), self.lyrics.as_ref().map(|l| l.loading).unwrap_or(true));
         if key == self.embed_lyrics_for { return; }
         self.embed_lyrics_for = key;
-        let lines = self.lyrics.as_ref().map(|l| l.lines.clone()).unwrap_or_default();
-        let on = self.karaoke && self.stage;
-        if let Some(e) = self.embed.as_mut() { e.lyrics(&lines, on); }
+        let lines = if on {
+            self.lyrics.as_ref().map_or(&[][..], |lyrics| lyrics.lines.as_slice())
+        } else {
+            &[]
+        };
+        if let Some(e) = self.embed.as_mut() { e.lyrics(lines, on); }
     }
     /// Клип YouTube в режиме без плеера (yt-dlp + Media Foundation), только когда он нужен на экране.
     fn sync_video(&mut self) {
-        let want = self.stage && self.route == Route::Engine && self.prefs.ytdlp_video && self.cur().is_some_and(|c| c.source == "youtube");
+        let want = self.stage && !self.mini && self.route == Route::Engine && self.prefs.clips_visible(self.game_view.hides_window()) && self.cur().is_some_and(|c| c.source == "youtube")
+            && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed);
         if !want { if self.video.is_some() { self.video = None; } return; }
         if self.video.is_some() { return; }
+        if !self.ps.started { return; }
         let (Some(exe), Some(c)) = (self.ytdlp_exe(), self.cur().cloned()) else { return };
         self.video = Some(crate::video::Video::open(exe, c.id.trim_start_matches("youtube:").to_string(), self.ctx.clone(), self.rt.clone(), self.ps.pos, self.eng.playing()));
     }
@@ -967,8 +1277,9 @@ impl SiloApp {
         let c = self.order[self.pos as usize];
         if self.prefs.shuffle { self.order = Self::shuffled(self.queue.len(), Some(c)); self.pos = 0; } else { self.order = (0..self.queue.len()).collect(); self.pos = c as isize; }
         self.cur_key = self.cur().map(|c| format!("{}#{}", c.id, self.pos)).unwrap_or_default();
-        self.preloaded = None;
-        self.eng.cancel_preload();
+        if self.eng.cancel_preload() {
+            self.preloaded = None;
+        }
         self.session_dirty = true;
     }
     pub fn move_queue(&mut self, from: usize, to: usize) {
@@ -1010,4 +1321,33 @@ pub fn diag(msg: &str) {
     if std::fs::metadata(&p).map(|m| m.len() > 1_000_000).unwrap_or(false) { let _ = std::fs::remove_file(&p); }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) { let _ = writeln!(f, "[{secs}] {msg}"); }
+}
+
+#[cfg(test)]
+mod video_preferences_tests {
+    use super::Prefs;
+
+    #[test]
+    fn disabled_clips_hide_video_in_and_out_of_game_mode() {
+        let prefs = Prefs { clips_enabled: false, show_video: true, ..Prefs::default() };
+        assert!(!prefs.clips_visible(false));
+        assert!(!prefs.clips_visible(true));
+    }
+
+    #[test]
+    fn game_mode_temporarily_disables_enabled_clips() {
+        let prefs = Prefs::default();
+        assert!(prefs.clips_visible(false));
+        assert!(!prefs.clips_visible(true));
+        assert!(prefs.clips_visible(false));
+    }
+
+    #[test]
+    fn existing_video_and_panel_preferences_load_independently() {
+        let prefs: Prefs = serde_json::from_str(r#"{"ytdlpVideo":false,"showVideo":true}"#).unwrap();
+        assert!(!prefs.clips_visible(false));
+        assert!(prefs.show_video);
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["ytdlpVideo"], false);
+    }
 }

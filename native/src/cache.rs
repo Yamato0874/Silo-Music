@@ -59,7 +59,6 @@ impl Cache {
         let p = self.enhanced_path(key);
         std::fs::metadata(&p).ok().filter(|m| m.len() > 1024).map(|_| p)
     }
-    pub fn is_inflight(&self, key: &str) -> bool { self.st.lock().unwrap().inflight.contains(key) }
     /// Занять загрузку: false — уже идёт, или недавно не удалась.
     pub fn begin(&self, key: &str, now: f64) -> bool {
         let mut s = self.st.lock().unwrap();
@@ -71,6 +70,19 @@ impl Cache {
         let mut s = self.st.lock().unwrap();
         s.inflight.remove(key);
         match path { Some(p) => { s.files.insert(key.to_string(), p); s.retry_at.remove(key); } None => { s.retry_at.insert(key.to_string(), now + 60.0); } }
+    }
+    pub fn cancel(&self, key: &str) { self.st.lock().unwrap().inflight.remove(key); }
+
+    pub fn save_completed_audio(&self, key: &str, extension: &str, bytes: &[u8]) {
+        {
+            let mut state = self.st.lock().unwrap();
+            if state.files.get(key).is_some_and(|path| path.is_file()) || !state.inflight.insert(key.to_owned()) { return; }
+        }
+        let target = self.path_for(key, extension);
+        let partial = self.tmp_for(key, extension);
+        let saved = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, &target)).is_ok();
+        if saved { self.finish(key, Some(target), 0.0); }
+        else { let _ = std::fs::remove_file(partial); self.cancel(key); }
     }
     pub fn path_for(&self, key: &str, ext: &str) -> PathBuf { self.dir.join(format!("{key}.{ext}")) }
     pub fn tmp_for(&self, key: &str, ext: &str) -> PathBuf { self.dir.join(format!("{key}.dl.{ext}")) }
@@ -144,6 +156,8 @@ mod tests {
         let c = Cache::new(&d);
         assert!(c.begin("k", 0.0));
         assert!(!c.begin("k", 0.0));
+        c.cancel("k");
+        assert!(c.begin("k", 0.0));
         c.finish("k", None, 10.0);
         assert!(!c.begin("k", 20.0)); // кулдаун 60 с
         assert!(c.begin("k", 80.0));

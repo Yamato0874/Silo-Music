@@ -1,6 +1,6 @@
 # Сторонние компоненты нативной версии Silo Player (1.1)
 
-Нативная версия (папка `native/`) собрана из следующих Rust-пакетов. Список получен командой `cargo metadata` для Windows (нормальные и сборочные зависимости), всего пакетов: **316**. Лицензия самой программы: [MIT](../LICENSE). Тексты лицензий лежат в исходниках каждого пакета на crates.io.
+Нативная версия (папка `native/`) собрана из следующих Rust-пакетов. Список получен командой `cargo metadata` для Windows (нормальные и сборочные зависимости), всего пакетов: **317**. Лицензия самой программы: [MIT](../LICENSE). Тексты лицензий лежат в исходниках каждого пакета на crates.io.
 
 Пакеты ядра (`core/`) общие с обычной версией, их лицензии перечислены в [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md).
 
@@ -12,7 +12,7 @@
 | MIT | 41 |
 | Apache-2.0 OR MIT | 24 |
 | Unicode-3.0 | 18 |
-| MPL-2.0 | 15 |
+| MPL-2.0 | 16 |
 | Apache-2.0 | 12 |
 | MIT/Apache-2.0 | 7 |
 | MIT OR Apache-2.0 OR Zlib | 6 |
@@ -284,6 +284,7 @@ Apollo: автор JusperLee (github.com/JusperLee/Apollo), лицензия CC 
 | symphonia-format-ogg | 0.6.1 | MPL-2.0 | https://github.com/pdeljanov/Symphonia |
 | symphonia-format-riff | 0.6.1 | MPL-2.0 | https://github.com/pdeljanov/Symphonia |
 | symphonia-metadata | 0.6.1 | MPL-2.0 | https://github.com/pdeljanov/Symphonia |
+| symphonia-opus | 0.1.3 | MPL-2.0 | https://github.com/jiztastamablastamarang/symphonia-opus |
 | syn | 2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
 | syn | 3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
 | sync_wrapper | 1.0.2 | Apache-2.0 | https://github.com/Actyx/sync_wrapper |

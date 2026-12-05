@@ -4,16 +4,31 @@ use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, P
 use silo_core::model::Track;
 
 use crate::app::{Act, Ask, Route, SiloApp, Tab, ToastKind, NAV};
+use crate::game_mode::{GameView, IslandMode, Shortcut};
 use crate::theme::{bold, mix, paint_icon};
 use crate::widgets::*;
 
 const FOOT_H: f32 = 84.0;
 
 impl eframe::App for SiloApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.network.stop();
+        self.save_session();
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        crate::demo::hover_test_input(input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // команды трея, глобальных клавиш и плашки Windows
         while let Ok(c) = self.plat.rx.try_recv() {
             use crate::platform::Cmd;
+            // A queued skip changes the selection before the next tick opens it.
+            // Commands targeting a deck must apply to the newly selected track.
+            if matches!(c, Cmd::Toggle | Cmd::Play | Cmd::Pause | Cmd::SeekTo(_) | Cmd::Shortcut(Shortcut::Toggle)) {
+                self.sync_current_track();
+            }
             match c {
                 Cmd::Toggle => self.toggle(),
                 Cmd::Play => self.set_playing(true),
@@ -21,27 +36,61 @@ impl eframe::App for SiloApp {
                 Cmd::Next => self.skip(1),
                 Cmd::Prev => self.skip(-1),
                 Cmd::SeekTo(s) => self.seek(s),
-                Cmd::Show => { ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)); ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
+                Cmd::Shortcut(action) => self.global_shortcut(action),
+                Cmd::CycleView => self.cycle_game_view(),
+                Cmd::Show => {
+                    self.set_game_view(GameView::Window);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 Cmd::Quit => { self.quit = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
             }
         }
         // крестик прячет окно в трей, музыка продолжает играть; выход — из меню трея
         if ctx.input(|i| i.viewport().close_requested()) && self.prefs.tray && !self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.set_game_view(GameView::Tray);
         }
         // самопроверка: рисовать кадры, даже если окно перекрыто другими окнами
-        if self.demo.is_some() { ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden); }
+        if !self.game_view.hides_window() && self.demo.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
         // в фоне (игра, другое окно) почти не рисуем
         let bg = ctx.input(|i| !i.viewport().focused.unwrap_or(true) || i.viewport().minimized.unwrap_or(false));
-        crate::widgets::BG.store(bg && self.demo.is_none() && std::env::var_os("SILO_BENCH_FG").is_none(), std::sync::atomic::Ordering::Relaxed);
+        let throttle_visuals = self.game_view.hides_window()
+            || (bg && self.demo.is_none() && std::env::var_os("SILO_BENCH_FG").is_none());
+        crate::widgets::BG.store(throttle_visuals, std::sync::atomic::Ordering::Relaxed);
+        self.eng.set_analyser_enabled(self.viz && !self.game_view.hides_window() && !throttle_visuals);
         let t0 = std::time::Instant::now();
         self.tick();
+        if self.mini || !self.prefs.clips_visible(self.game_view.hides_window()) {
+            self.hide_embed_video();
+        }
+        let mut island = self.prefs.game.island;
+        island.mode = if self.game_view == GameView::Island && !self.quit {
+            IslandMode::Pinned
+        } else {
+            IslandMode::Off
+        };
+        let track = self.order.get(self.pos as usize).and_then(|i| self.queue.get(*i))
+            .map(|track| (track.id.as_str(), track.name.as_str(), track.artist.as_str()));
+        let status = if self.ps.buffering {
+            crate::island::PlaybackStatus::Buffering
+        } else if self.ps.playing {
+            crate::island::PlaybackStatus::Playing
+        } else {
+            crate::island::PlaybackStatus::Paused
+        };
+        let volume = (self.prefs.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        self.island.sync(ctx, island, track, status, volume);
         crate::demo::slow("tick", t0);
         self.plat.set_state(self.ps.playing, self.ps.pos);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.game_view.hides_window() {
+            return;
+        }
         let ctx = ui.ctx().clone();
         let _g = crate::demo::SlowGuard(std::time::Instant::now(), "ui");
         crate::demo::frame(self, &ctx);
@@ -53,9 +102,12 @@ impl eframe::App for SiloApp {
             if self.mini { self.footer(ui, true); return; }
             egui::Panel::bottom("foot").exact_size(FOOT_H).frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.line))).show_inside(ui, |ui| self.footer(ui, false));
             let narrow = ui.available_width() < 900.0;
-            egui::Panel::left("nav").exact_size(if narrow { 64.0 } else { 224.0 }).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 14))).show_inside(ui, |ui| self.nav(ui, narrow));
+            egui::Panel::left("nav").exact_size(if narrow { 64.0 } else { 224.0 }).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 14))).show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("nav-scroll").auto_shrink([false, false]).show(ui, |ui| self.nav(ui, narrow));
+            });
             if (self.show_q || self.show_l) && !self.stage {
-                egui::Panel::right("side").exact_size(344.0).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::same(14))).show_inside(ui, |ui| {
+                let width = if narrow { (ui.available_width() * 0.39).clamp(246.0, 300.0) } else { 344.0 };
+                egui::Panel::right("side").exact_size(width).resizable(false).frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::same(14))).show_inside(ui, |ui| {
                     if self.show_q { self.queue_panel(ui) } else { self.lyrics_panel(ui) }
                 });
             }
@@ -70,7 +122,7 @@ impl eframe::App for SiloApp {
                                 paint_icon(ui.painter(), r, "alert", pal.acc, false);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if btn_sm(ui, &pal, V::Solid, None, self.t("settings"), false).clicked() { go = true; }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| { let (busy, msg) = crate::ytdlp::download_state(); let text = if busy { "Скачиваю yt-dlp (один раз, около 24 МБ)…".to_string() } else if msg.starts_with("не удалось") { format!("{msg}. {}", self.t("ytDlpBanner")) } else { self.t("ytDlpBanner").to_string() }; ui.add(egui::Label::new(RichText::new(text).color(pal.fg).size(12.5)).wrap()); });
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| { let (busy, msg) = crate::ytdlp::download_state(); let text = if busy { self.t("ytDlpDownloading").to_string() } else if msg.starts_with("не удалось") { format!("{msg}. {}", self.t("ytDlpBanner")) } else { self.t("ytDlpBanner").to_string() }; ui.add(egui::Label::new(RichText::new(text).color(pal.fg).size(12.5)).wrap()); });
                                 });
                             });
                         });
@@ -81,12 +133,18 @@ impl eframe::App for SiloApp {
                     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
                         // страница не шире 1180 px и по центру на широком окне
                         let full = ui.available_width();
-                        let w = (full - 56.0).min(1180.0).max(200.0);
-                        let pad = ((full - w) / 2.0).max(28.0);
-                        ui.add_space(22.0);
+                        let gutter = if full < 600.0 { 16.0 } else { 24.0 };
+                        let w = (full - 2.0 * gutter).clamp(1.0, 1180.0);
+                        let pad = ((full - w) / 2.0).max(0.0);
+                        ui.add_space(24.0);
                         ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space(pad);
-                            ui.vertical(|ui| { ui.set_width(w); self.page(ui); });
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.set_width(w);
+                                self.page(ui);
+                            });
                         });
                         ui.add_space(40.0);
                     });
@@ -117,7 +175,7 @@ impl SiloApp {
             let now = self.cur().map(|c| format!("{} · {}", c.name, c.artist)).unwrap_or_default();
             paint_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(12.0, 10.0), Vec2::splat(15.0)), "echo", pal.acc, false);
             ui.painter().text(r.min + Vec2::new(34.0, r.height() / 2.0), Align2::LEFT_CENTER, "Silo", bold(13.0), pal.fg);
-            if !now.is_empty() { paint_trunc(ui, r.min + Vec2::new(72.0, r.height() / 2.0 - 8.0), &now, FontId::proportional(12.5), pal.mut_, (r.width() - 260.0).max(50.0), Align2::LEFT_TOP); }
+            if !now.is_empty() { paint_trunc(ui, r.min + Vec2::new(72.0, r.height() / 2.0 - 8.0), &now, FontId::proportional(12.5), pal.mut_, (r.width() - 365.0).max(50.0), Align2::LEFT_TOP); }
         }
         let bw = if self.mini { 34.0 } else { 46.0 };
         // статус нейросети «Средний»: что сейчас делается
@@ -130,7 +188,14 @@ impl SiloApp {
                 Install::Ready if self.prefs.upscale == 2 && (run.is_some() || q > 0) => Some(format!("{}: {}", if self.en() { "Enhancing next tracks" } else { "Улучшаю следующие треки" }, q + usize::from(run.is_some()))),
                 _ => None,
             };
-            if let Some(m) = msg { paint_trunc(ui, Pos2::new(r.right() - bw * 3.0 - 12.0, r.center().y), &m, FontId::proportional(12.0), pal.acc, (r.width() - 420.0).max(60.0), Align2::RIGHT_CENTER); }
+            if let Some(m) = msg { paint_trunc(ui, Pos2::new(r.right() - bw * 3.0 - 120.0, r.center().y), &m, FontId::proportional(12.0), pal.acc, (r.width() - 530.0).max(60.0), Align2::RIGHT_CENTER); }
+            let button = Rect::from_min_size(Pos2::new(r.right() - bw * 3.0 - 108.0, r.top() + 3.0), Vec2::new(100.0, r.height() - 6.0));
+            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(button));
+            let enabled = self.network.running();
+            let label = if enabled { "networkOn" } else if self.network.active() { "networkStarting" } else { "networkOff" };
+            if btn_sized(&mut slot, &pal, V::Solid, None, self.t(label), enabled, button.height(), true).clicked() {
+                self.toggle_network();
+            }
         }
         let mut x = r.right() - bw;
         for (k, ic) in [(2, "close"), (1, if maxed { "restore" } else { "max" }), (0, "min")] {
@@ -189,14 +254,14 @@ impl SiloApp {
             if !narrow { ui.label(RichText::new("Silo").font(bold(19.0)).color(pal.fg)); ui.label(RichText::new(concat!("native ", env!("CARGO_PKG_VERSION"))).size(11.0).color(pal.mut_)); }
         });
         ui.add_space(14.0);
+        let row_height = if ui.available_height() >= 570.0 { 38.0 } else { 36.0 };
         for (group, items) in NAV.iter() {
             if !narrow { ui.label(RichText::new(self.t(group).to_uppercase()).size(11.0).color(pal.mut_)); }
             ui.add_space(2.0);
             for (tab, key, ic) in items.iter() {
                 let active = self.tab == *tab;
                 let label = if narrow { "" } else { self.t(key) };
-                let r = btn_sized(ui, &pal, V::Nav, Some(ic), label, active, 36.0, true);
-                if *tab == Tab::Echo && self.wave { ui.painter().circle_filled(Pos2::new(r.rect.right() - 14.0, r.rect.center().y), 4.0, pal.acc); }
+                let r = btn_sized(ui, &pal, V::Nav, Some(ic), label, active, row_height, true);
                 if r.clicked() { self.tab = *tab; }
                 if narrow { r.on_hover_text(self.t(key)); }
             }
@@ -209,7 +274,6 @@ impl SiloApp {
             Tab::Home => self.page_home(ui),
             Tab::Search => self.page_search(ui),
             Tab::Browse => self.page_browse(ui),
-            Tab::Echo => self.page_echo(ui),
             Tab::Liked => self.page_liked(ui),
             Tab::Playlists => self.page_playlists(ui),
             Tab::Downloads => self.page_downloads(ui),
@@ -221,29 +285,96 @@ impl SiloApp {
         }
     }
 
-    /// Окно официального плеера: маленькая панель в углу (если «показывать видео») или почти невидимая.
+    fn global_shortcut(&mut self, action: crate::game_mode::Shortcut) {
+        match action {
+            Shortcut::Toggle => self.toggle(),
+            Shortcut::Next => self.skip(1),
+            Shortcut::Prev => self.skip(-1),
+            Shortcut::VolumeUp | Shortcut::VolumeDown => {
+                let step = if action == Shortcut::VolumeUp { 0.05 } else { -0.05 };
+                self.prefs.volume = (self.prefs.volume + step).clamp(0.0, 1.0);
+                self.set_volume_live(self.prefs.volume);
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(450));
+            }
+            Shortcut::CycleView => self.cycle_game_view(),
+        }
+    }
+
+    pub fn cycle_game_view(&mut self) {
+        self.set_game_view(self.game_view.next());
+    }
+
+    fn set_game_view(&mut self, view: GameView) {
+        if view == self.game_view {
+            return;
+        }
+        let hidden = view.hides_window();
+        if hidden && !self.plat.has_tray() && !self.plat.hotkeys.is_registered(Shortcut::CycleView) {
+            self.toast(self.t("gameNoRestore"), ToastKind::Error);
+            return;
+        }
+
+        let was_hidden = self.game_view.hides_window();
+        self.game_view = view;
+        if hidden != was_hidden {
+            if hidden {
+                self.enh.clear_pending();
+                self.video = None;
+                self.hide_embed_video();
+            } else if self.karaoke {
+                self.load_lyrics();
+            }
+            if !self.plat.set_root_visible(!hidden) {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!hidden));
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn hide_embed_video(&mut self) {
+        if self.embed_rect.take().is_some() {
+            if let Some(embed) = &self.embed {
+                embed.hide_video();
+            }
+        }
+    }
+
+    fn show_embed_video(&mut self, bounds: [f32; 4]) {
+        if self.embed_rect == Some(bounds) { return; }
+        if let Some(embed) = &self.embed {
+            embed.set_rect(bounds);
+            self.embed_rect = Some(bounds);
+        }
+    }
+
     fn place_embed(&mut self, main: Rect) {
-        if self.route != Route::Embed { return; }
-        let r = if self.prefs.show_video { [main.right() - 396.0, main.bottom() - 230.0, 380.0, 214.0] } else { [main.right() - 2.0, main.bottom() - 2.0, 2.0, 2.0] };
-        if self.embed_rect != Some(r) { if let Some(e) = &self.embed { e.set_rect(r); } self.embed_rect = Some(r); }
+        if self.route == Route::Embed && self.prefs.show_video && self.prefs.clips_visible(self.game_view.hides_window()) {
+            self.show_embed_video([main.right() - 396.0, main.bottom() - 230.0, 380.0, 214.0]);
+        } else {
+            self.hide_embed_video();
+        }
     }
 
     // ---------- нижняя панель ----------
     fn footer(&mut self, ui: &mut Ui, mini: bool) {
         let pal = self.pal;
         let full = ui.available_rect_before_wrap();
+        let dense = !mini && full.width() < 980.0;
         let cur = self.cur().cloned();
         let ps = self.ps;
         // слева: обложка, название, исполнитель, оценки
-        let left = Rect::from_min_size(full.min, Vec2::new((full.width() * 0.3).clamp(220.0, 360.0), full.height()));
+        let left_width = if dense { (full.width() * 0.33).clamp(250.0, 300.0) } else { (full.width() * 0.30).clamp(220.0, 360.0) };
+        let left = Rect::from_min_size(full.min, Vec2::new(left_width, full.height()));
         let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink2(Vec2::new(14.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
         if let Some(c) = &cur {
-            let cs = if mini { 56.0 } else { 56.0 };
+            let cs = if dense { 46.0 } else { 56.0 };
+            if !mini { lu.spacing_mut().item_spacing.x = 4.0; }
             let (cr, resp) = lu.allocate_exact_size(Vec2::splat(cs), Sense::click());
-            if self.viz && !BG.load(std::sync::atomic::Ordering::Relaxed) { self.paint_viz(&lu, cr); } else { paint_cover_hd(&lu, &pal, &self.imgs, &c.image, cr, 8); }
+            if self.viz && !self.game_view.hides_window() && !BG.load(std::sync::atomic::Ordering::Relaxed) { self.paint_viz(&lu, cr); } else { paint_cover_hd(&lu, &pal, &self.imgs, self.track_cover(c), cr, 8); }
             if resp.on_hover_text(self.t("vizToggle")).clicked() { self.viz = !self.viz; }
-            lu.add_space(10.0);
-            let w = (left.width() - cs - 130.0).max(60.0);
+            lu.add_space(if dense { 4.0 } else { 10.0 });
+            let w = if mini { (left.width() - cs - 130.0).max(60.0) }
+                else { (left.width() - cs - 28.0 - 84.0 - if dense { 24.0 } else { 30.0 }).max(25.0) };
             lu.vertical(|ui| {
                 ui.add_space(14.0);
                 label_trunc(ui, &c.name, bold(14.5), pal.fg, w).on_hover_text(&c.name);
@@ -259,27 +390,29 @@ impl SiloApp {
             lu.label(RichText::new(self.t("nothingPlaying")).color(pal.mut_));
         }
         // справа: громкость, скорость, текст, очередь, сцена, мини
-        let rw = if mini { 150.0 } else { 330.0 };
+        let rw = if mini { 150.0 } else if dense { 308.0 } else { 366.0 };
         let right = Rect::from_min_max(Pos2::new(full.right() - rw, full.top()), full.max);
         let mut ru = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(Vec2::new(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-        if icon_btn(&mut ru, &pal, if self.mini { "expand" } else { "mini" }, 30.0, self.mini, self.t(if self.mini { "miniOff" } else { "mini" })).clicked() { self.toggle_mini(); }
+        if !mini { ru.spacing_mut().item_spacing.x = 4.0; }
+        let icon_size = if dense { 26.0 } else { 30.0 };
+        if icon_btn(&mut ru, &pal, if self.mini { "expand" } else { "mini" }, icon_size, self.mini, self.t(if self.mini { "miniOff" } else { "mini" })).clicked() { self.toggle_mini(); }
         if !mini {
-            if icon_btn(&mut ru, &pal, "queue", 30.0, self.show_q, &format!("{} (Q)", self.t("queue"))).clicked() { self.show_q = !self.show_q; self.show_l = false; }
-            if icon_btn(&mut ru, &pal, "lyrics", 30.0, self.show_l, &format!("{} (T)", self.t("lyrics"))).clicked() { self.show_l = !self.show_l; self.show_q = false; if self.show_l { self.load_lyrics(); } }
-            if icon_btn(&mut ru, &pal, "karaoke", 30.0, self.karaoke, self.t("karaokeHint")).clicked() { self.karaoke = !self.karaoke; self.stage = self.karaoke; if self.karaoke { self.load_lyrics(); } }
-            if icon_btn(&mut ru, &pal, "video", 30.0, self.stage && !self.karaoke, self.t("videoHint")).clicked() { self.stage = !(self.stage && !self.karaoke); self.karaoke = false; }
+            if icon_btn(&mut ru, &pal, "queue", icon_size, self.show_q, &format!("{} (Q)", self.t("queue"))).clicked() { self.show_q = !self.show_q; self.show_l = false; }
+            if icon_btn(&mut ru, &pal, "lyrics", icon_size, self.show_l, &format!("{} (T)", self.t("lyrics"))).clicked() { self.show_l = !self.show_l; self.show_q = false; if self.show_l { self.load_lyrics(); } }
+            if icon_btn(&mut ru, &pal, "karaoke", icon_size, self.karaoke, self.t("karaokeHint")).clicked() { self.karaoke = !self.karaoke; self.stage = self.karaoke; if self.karaoke { self.load_lyrics(); } }
+            if icon_btn(&mut ru, &pal, "video", icon_size, self.stage && !self.karaoke, self.t("videoHint")).clicked() { self.stage = !(self.stage && !self.karaoke); self.karaoke = false; }
             let rate = self.prefs.rate;
-            let sp = icon_btn(&mut ru, &pal, "speed", 30.0, (rate - 1.0).abs() > 0.01, &format!("{}: {rate}×", self.t("speed")));
+            let sp = icon_btn(&mut ru, &pal, "speed", icon_size, (rate - 1.0).abs() > 0.01, &format!("{}: {rate}×", self.t("speed")));
             egui::Popup::menu(&sp).show(|ui| {
                 for r in [0.75f32, 1.0, 1.25, 1.5, 2.0] { if ui.selectable_label((self.prefs.rate - r).abs() < 0.01, format!("{r}×")).clicked() { self.prefs.rate = r; } }
             });
         }
         let mut v = self.prefs.volume;
-        let (vr, ch) = slider(&mut ru, &pal, &mut v, 0.0, 1.0, if mini { 70.0 } else { 100.0 }, 0.05);
+        let (vr, ch) = slider(&mut ru, &pal, &mut v, 0.0, 1.0, if mini { 70.0 } else if dense { 64.0 } else { 100.0 }, 0.05);
         if ch { self.prefs.volume = v; self.set_volume_live(v); }
         vr.on_hover_text(format!("{}: {}%", self.t("volume"), (v * 100.0).round()));
         let vic = if self.prefs.volume == 0.0 { "mute" } else if self.prefs.volume < 0.4 { "volumeLow" } else { "volume" };
-        if icon_btn(&mut ru, &pal, vic, 30.0, false, &format!("{} (M)", self.t("volume"))).clicked() { self.prefs.volume = if self.prefs.volume == 0.0 { 0.8 } else { 0.0 }; self.set_volume_live(self.prefs.volume); }
+        if icon_btn(&mut ru, &pal, vic, icon_size, false, &format!("{} (M)", self.t("volume"))).clicked() { self.prefs.volume = if self.prefs.volume == 0.0 { 0.8 } else { 0.0 }; self.set_volume_live(self.prefs.volume); }
         // центр: кнопки и полоса перемотки
         let cl = left.right() + 10.0;
         let cr_ = right.left() - 10.0;
@@ -298,17 +431,43 @@ impl SiloApp {
         // большая круглая кнопка
         let pr = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(40.0));
         let presp = ui.interact(pr, ui.id().with("playbtn"), Sense::click());
-        let hov = ui.ctx().animate_bool(presp.id, presp.hovered());
-        ui.painter().circle_filled(pr.center(), 20.0 + hov * 1.5, pal.acc);
-        let busy = self.route == Route::Waiting || (self.route == Route::Embed && self.embed.as_ref().is_some_and(|e| !e.st.lock().unwrap().ready) && cur.is_some());
-        if busy { paint_spinner(ui, &pal, pr.shrink(8.0)); } else { paint_icon(ui.painter(), pr.shrink(10.0), if ps.playing { "pause" } else { "play" }, pal.on_acc, true); }
-        if presp.on_hover_text(self.t(if ps.playing { "pause" } else { "play" })).clicked() { self.toggle(); }
+        if mini {
+            let hov = ui.ctx().animate_bool(presp.id, presp.hovered());
+            ui.painter().circle_filled(pr.center(), 20.0 + hov * 1.5, pal.acc);
+        } else {
+            let amount = if presp.is_pointer_button_down_on() { 0.22 } else if presp.hovered() { 0.13 } else { 0.0 };
+            ui.painter().circle_filled(pr.center(), 20.0, mix(pal.acc, pal.on_acc, amount));
+            if presp.has_focus() { ui.painter().circle_stroke(pr.center(), 17.0, Stroke::new(1.0, pal.on_acc)); }
+        }
+        let failed = !mini && self.can_retry_ytdlp();
+        let retrying = !mini && self.is_retrying_ytdlp();
+        let loading = !mini && self.route == Route::Engine && ps.buffering;
+        let busy = self.route == Route::Waiting
+            || (self.route == Route::Embed && self.embed.as_ref().is_some_and(|e| !e.st.lock().unwrap().ready) && cur.is_some())
+            || retrying || loading;
+        if busy { paint_spinner(ui, &pal, pr.shrink(8.0)); } else { paint_icon(ui.painter(), pr.shrink(10.0), if failed { "refresh" } else if ps.playing { "pause" } else { "play" }, pal.on_acc, true); }
+        let play_label = self.t(if failed { "ytDlpRetry" } else if retrying { "ytDlpRetrying" } else if ps.playing { "pause" } else { "play" });
+        if !mini { presp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !retrying, play_label)); }
+        if presp.on_hover_text(play_label).clicked() && !retrying { self.toggle(); }
         if cbtn(ui, cx + bw * 1.15, "next", 34.0, false, self.t("next")).clicked() { self.skip(1); }
         let rep = self.prefs.repeat.clone();
         if cbtn(ui, cx + bw * 2.3, if rep == "one" { "repeatOne" } else { "repeat" }, 30.0, rep != "off", &format!("{} (R)", self.t("repeat"))).clicked() {
             self.prefs.repeat = match rep.as_str() { "off" => "all", "all" => "one", _ => "off" }.into();
         }
         if mini { return; }
+        if failed {
+            let rect = Rect::from_min_max(Pos2::new(center.left(), center.top() + 46.0), center.max);
+            let mut action = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Center)));
+            if btn_sm(&mut action, &pal, V::Solid, Some("refresh"), self.t("ytDlpRetry"), false).on_hover_text(self.t("ytDlpFail")).clicked() {
+                self.retry_failed_ytdlp();
+            }
+            return;
+        }
+        if loading || retrying {
+            ui.painter().text(Pos2::new(cx, center.top() + 60.0), Align2::CENTER_CENTER,
+                self.t(if retrying { "ytDlpRetrying" } else { "playbackLoading" }), FontId::proportional(12.0), pal.mut_);
+            return;
+        }
         // полоса перемотки: между тиками бегунок движется сам, перетаскивание не дёргает плеер до отпускания
         let by = center.top() + 60.0;
         let tw = 44.0;
@@ -394,6 +553,7 @@ impl SiloApp {
     fn queue_panel(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let up = self.upcoming();
+        let queue: Vec<_> = self.cur().into_iter().chain(&up).cloned().collect();
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.t("queue")).font(bold(17.0)));
             if !up.is_empty() { ui.label(RichText::new(up.len().to_string()).color(pal.mut_)); }
@@ -415,6 +575,7 @@ impl SiloApp {
                 }
             });
         });
+        self.download_all_button(ui, &queue, true);
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(c) = self.cur().cloned() {
@@ -500,9 +661,10 @@ impl SiloApp {
         let cur = self.cur().cloned();
         // фон: клип (yt-dlp), официальный плеер или крупная обложка
         let mut has_video = false;
-        if self.route == Route::Embed && self.embed.is_some() {
-            let r = [rect.left(), rect.top(), rect.width(), rect.height()];
-            if self.embed_rect != Some(r) { if let Some(e) = &self.embed { e.set_rect(r); } self.embed_rect = Some(r); }
+        let embed_video = self.route == Route::Embed && self.embed.is_some()
+            && self.prefs.clips_visible(self.game_view.hides_window());
+        if embed_video {
+            self.show_embed_video([rect.left(), rect.top(), rect.width(), rect.height()]);
             has_video = true;
         } else if let Some(v) = self.video.as_mut() {
             let (pos, pl) = (self.ps.pos, self.ps.playing);
@@ -520,13 +682,11 @@ impl SiloApp {
             if let Some(c) = &cur {
                 let s = (rect.height() * 0.5).min(rect.width() * 0.5).min(420.0);
                 paint_cover_hd(ui, &pal, &self.imgs, &c.image, Rect::from_center_size(rect.center() - Vec2::new(0.0, if self.karaoke { rect.height() * 0.18 } else { 0.0 }), Vec2::splat(s)), 14);
-                if cur.as_ref().is_some_and(|c| c.source == "youtube") && self.prefs.yt_mode == "ytdlp" && !self.prefs.ytdlp_video {
-                    ui.painter().text(rect.center_bottom() - Vec2::new(0.0, 30.0), Align2::CENTER_CENTER, self.t("ytDlpVideo"), FontId::proportional(12.0), Color32::from_gray(140));
-                }
+
             }
         }
         // караоке: бегущий снизу вверх текст поверх клипа; текущая строка крупная и яркая
-        if self.karaoke && !(self.route == Route::Embed && self.embed.is_some()) {
+        if self.karaoke && !self.game_view.hides_window() && !embed_video {
             self.load_lyrics();
             let pos = self.ps.pos + 0.15;
             let kp = ui.painter_at(rect);
@@ -570,8 +730,10 @@ impl SiloApp {
         // кнопка закрытия сцены
         let cr = Rect::from_min_size(rect.right_top() + Vec2::new(-46.0, 12.0), Vec2::splat(34.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(cr));
-        if !(self.route == Route::Embed && self.embed.is_some()) && icon_btn(&mut c, &pal, "close", 34.0, false, "Esc").clicked() { self.stage = false; self.karaoke = false; }
-        if self.ps.playing { repaint(ui.ctx(), 40); }
+        if !embed_video && icon_btn(&mut c, &pal, "close", 34.0, false, "Esc").clicked() { self.stage = false; self.karaoke = false; }
+        if self.ps.playing && self.video.is_some() {
+            repaint(ui.ctx(), 40);
+        }
     }
 
     // ---------- перетаскивание файлов в окно ----------
