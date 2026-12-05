@@ -214,7 +214,6 @@ impl SiloApp {
                 let active = self.tab == *tab;
                 let label = if narrow { "" } else { self.t(key) };
                 let r = btn_sized(ui, &pal, V::Nav, Some(ic), label, active, row_height, true);
-                if *tab == Tab::Echo && self.wave { ui.painter().circle_filled(Pos2::new(r.rect.right() - 14.0, r.rect.center().y), 4.0, pal.acc); }
                 if r.clicked() { self.tab = *tab; }
                 if narrow { r.on_hover_text(self.t(key)); }
             }
@@ -227,7 +226,6 @@ impl SiloApp {
             Tab::Home => self.page_home(ui),
             Tab::Search => self.page_search(ui),
             Tab::Browse => self.page_browse(ui),
-            Tab::Echo => self.page_echo(ui),
             Tab::Liked => self.page_liked(ui),
             Tab::Playlists => self.page_playlists(ui),
             Tab::Downloads => self.page_downloads(ui),

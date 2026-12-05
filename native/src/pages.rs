@@ -848,32 +848,6 @@ impl SiloApp {
     }
 
     // ---------- Эхо ----------
-    pub fn page_echo(&mut self, ui: &mut Ui) {
-        let pal = self.pal;
-        let en = self.en();
-        self.load_missing();
-        page_head(ui, &pal, self.t("echo"), "", |_| {});
-        self.echo_hero(ui, crate::i18n::tr("echo", en));
-        if let Some(m) = self.pages.missing.clone().filter(|m| !m.is_empty()) {
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("{}: {}. {}", self.t("echoNoKeys"), m.iter().map(|x| src_name(x, en)).collect::<Vec<_>>().join(", "), self.t("echoNoKeysHint"))).color(pal.mut_));
-        }
-        section_head(ui, &pal, self.t("diversityTitle"), |_| {});
-        self.diversity_chips(ui);
-        self.genre_chips(ui, 16);
-        let up = self.upcoming();
-        if self.wave && !up.is_empty() {
-            section_head(ui, &pal, self.t("upNext"), |_| {});
-            let l: Tracks = Arc::new(up.into_iter().take(20).collect());
-            self.track_list(ui, "echo-up", &l, false, true, None);
-        }
-        if !self.wave && self.cur().is_none()
-            && btn(ui, &pal, V::Solid, None, self.t("playLiked"), false).clicked()
-        {
-            let l = be::liked_tracks(&self.be).unwrap_or_default();
-            if l.is_empty() { self.toast(self.t("noLikedYet"), ToastKind::Info); } else { self.play(SiloApp::shuffle_list(&l), 0, false); }
-        }
-    }
     fn diversity_chips(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let en = self.en();

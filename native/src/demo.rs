@@ -11,8 +11,8 @@ impl Demo {
     }
 }
 
-const STEPS: [(&str, f64); 20] = [
-    ("01-home", 6.0), ("02-search", 7.0), ("03-echo", 3.0), ("04-liked", 3.0), ("05-playlists", 3.0), ("06-history", 3.0),
+const STEPS: [(&str, f64); 19] = [
+    ("01-home", 6.0), ("02-search", 7.0), ("04-liked", 3.0), ("05-playlists", 3.0), ("06-history", 3.0),
     ("07-settings-look", 2.0), ("08-settings-yt", 2.0), ("09-settings-sound", 2.0), ("09b-ai-missing", 2.0), ("09c-ai-installing", 2.0), ("09d-ai-ready", 2.0), ("10-queue", 3.0), ("11-lyrics", 4.0), ("12-karaoke", 2.0), ("13-light", 3.0), ("14-preview", 8.0), ("15-youtube", 14.0), ("16-onb-eq", 2.0), ("17-onb-genres", 2.0),
 ];
 
@@ -49,7 +49,7 @@ fn bench_wave(app: &mut SiloApp, ctx: &egui::Context) {
             app.prefs.yt_mode = "ytdlp".into(); app.prefs.ytdlp_path = std::env::var("SILO_FAKE_YTDLP").unwrap_or_default();
             app.prefs.tastes = vec!["rock".into(), "indie".into()];
             if let Ok(u) = std::env::var("SILO_UPSCALE") { app.prefs.upscale = u.parse().unwrap_or(0); }
-            app.tab = Tab::Echo; app.start_wave(None, None); app.bench_step = 1; app.selftest_at = t; take_max(); take_frames(); log(app, "wave start");
+            app.tab = Tab::Home; app.start_wave(None, None); app.bench_step = 1; app.selftest_at = t; take_max(); take_frames(); log(app, "wave start");
         }
         1 if app.ps.playing && app.ps.pos > 0.3 => { eprintln!("[wave] первый звук через {:.1} с, худший кадр {:.0} мс", t - app.selftest_at, take_max()); app.bench_step = 2; app.selftest_at = t; take_frames(); }
         1 if t - app.selftest_at > 40.0 => { log(app, "NO SOUND"); std::process::exit(2); }
@@ -367,7 +367,6 @@ pub fn frame(app: &mut SiloApp, ctx: &egui::Context) {
         match step {
             "01-home" => app.tab = Tab::Home,
             "02-search" => { if app.tab != Tab::Search { app.tab = Tab::Search; app.demo_query("кино группа крови"); } }
-            "03-echo" => app.tab = Tab::Echo,
             "04-liked" => app.tab = Tab::Liked,
             "05-playlists" => app.tab = Tab::Playlists,
             "06-history" => app.tab = Tab::History,

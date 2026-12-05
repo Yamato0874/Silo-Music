@@ -74,9 +74,9 @@ impl Default for Prefs {
 pub fn quality_format(q: &str) -> String { match q { "low" => "mp31", "high" => "flac", _ => "mp32" }.into() }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab { Home, Search, Browse, Echo, Liked, Playlists, Downloads, History, Import, Banned, Settings, Artist }
+pub enum Tab { Home, Search, Browse, Liked, Playlists, Downloads, History, Import, Banned, Settings, Artist }
 pub const NAV: [(&str, &[(Tab, &str, &str)]); 3] = [
-    ("navListen", &[(Tab::Home, "home", "home"), (Tab::Search, "search", "search"), (Tab::Browse, "browse", "browse"), (Tab::Echo, "echo", "echo")]),
+    ("navListen", &[(Tab::Home, "home", "home"), (Tab::Search, "search", "search"), (Tab::Browse, "browse", "browse")]),
     ("navMine", &[(Tab::Liked, "liked", "heart"), (Tab::Playlists, "playlists", "playlist"), (Tab::Downloads, "downloads", "download"), (Tab::History, "history", "history")]),
     ("navMore", &[(Tab::Import, "import", "import"), (Tab::Banned, "banned", "ban"), (Tab::Settings, "settings", "settings")]),
 ];
