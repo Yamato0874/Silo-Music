@@ -1,8 +1,8 @@
 # Silo Player
 
-Локальный музыкальный плеер для Windows на Rust. Интерфейс на [egui](https://github.com/emilk/egui), собственный звуковой движок (symphonia и cpal), без веб-движка. Интерфейс на русском и английском, 7 тем. Текущая версия: **1.3.2**.
+Локальный музыкальный плеер для Windows на Rust. Интерфейс на [egui](https://github.com/emilk/egui), собственный звуковой движок (symphonia и cpal), без веб-движка. Интерфейс на русском и английском, 7 тем. Текущая версия: **1.3.3**.
 
-Проект открытый, лицензия [MIT](LICENSE). Сторонние лицензии: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) и [native/THIRD_PARTY_NATIVE.md](native/THIRD_PARTY_NATIVE.md). Заметки о версиях: [native/RELEASE_NOTES_1.3.2.md](native/RELEASE_NOTES_1.3.2.md) и страница [Releases](https://github.com/Yamato0874/Silo-Music/releases). Каждая новая версия публикуется там с описанием изменений.
+Проект открытый, лицензия [MIT](LICENSE). Сторонние лицензии: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) и [native/THIRD_PARTY_NATIVE.md](native/THIRD_PARTY_NATIVE.md). Заметки о версиях: [native/RELEASE_NOTES_1.3.3.md](native/RELEASE_NOTES_1.3.3.md) и страница [Releases](https://github.com/Yamato0874/Silo-Music/releases). Каждая новая версия публикуется там с описанием изменений.
 
 ## Возможности
 - **Режим «Библиотека yt-dlp»** (по умолчанию): поиск, «Эхо», подборки, страница артиста, звук и клип YouTube через yt-dlp без ключа API; запасной путь через бесплатные зеркала и официальный плеер. Режим «Чистый YouTube» с официальным плеером остаётся в Настройках.
@@ -29,6 +29,8 @@ powershell -File tools/fetch-ytdlp.ps1
 cd native/installer && makensis silo-native.nsi
 ```
 Служебные переменные для самопроверок (в обычной работе не нужны): `SILO_DATA_DIR`, `SILO_LOCAL_DIR` (отдельные папки данных), `SILO_DEMO` (снимки экранов), `SILO_SELFTEST` (проверка воспроизведения с поддельным yt-dlp).
+
+Для локальной сборки с обходом YouTube запустите `powershell -File tools/fetch-youtube-zapret.ps1 -SiloDirectory target-native/release`. Укажите каталог, в котором лежит `silo-native.exe`. При включении обхода Windows запросит права администратора. Лицензия профиля находится в [native/assets/youtube-zapret/LICENSE.txt](native/assets/youtube-zapret/LICENSE.txt).
 
 ## Данные пользователя
 База (`silo.db`: вкусы, история, оценки, плейлисты, настройки) лежит в `%APPDATA%\app.silo.player.native` вне папки установки и переживает обновление. Версия схемы хранится в `PRAGMA user_version`; перед миграцией и раз в сутки делается копия в `backups/` (остаются 10 свежих). Кэш звука лежит в `%LOCALAPPDATA%\app.silo.player.native` и ограничен по размеру.

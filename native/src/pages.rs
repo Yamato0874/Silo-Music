@@ -9,6 +9,7 @@ use silo_core::model::{PlaylistRef, SearchParams, Track};
 
 use crate::app::{quality_format, Act, Ask, SiloApp, Tab, ToastKind, Tracks};
 use crate::backend as be;
+use crate::search_request::SearchRequest;
 use crate::shell::src_name;
 use crate::taste;
 use crate::theme::{bold, mix, paint_icon, THEMES};
@@ -17,10 +18,15 @@ use crate::widgets::*;
 #[derive(Default)]
 pub struct ListState { pub filter: String, pub limit: usize }
 
+fn search_history(backend: &be::App) -> Vec<String> {
+    be::get_setting(backend, "search_history".into()).ok().and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default()
+}
+
 #[derive(Default)]
 pub struct Pages {
     pub acts: Vec<Act>,
     pub focus_search: bool,
+    game_bindings: Option<[String; crate::game_mode::ACTIONS.len()]>,
     pub focus_ai: bool,
     pub dirty_ratings: bool,
     pub pl_reload: bool,
@@ -30,15 +36,15 @@ pub struct Pages {
     lists: HashMap<String, ListState>,
     // поиск
     q: String,
-    q_changed_at: f64,
-    q_auto_done: String,
-    sug: Vec<Track>,
-    sug_for: String,
-    sug_sel: i32,
-    res: Option<Tracks>,
+    q_changed_at: Option<f64>,
+    search: SearchRequest,
+    pub(crate) res: Option<Tracks>,
+    search_local_count: usize,
+    pub(crate) search_owns_queue: bool,
+    downloads_revision: u64,
+    search_selection: Option<String>,
+    search_scroll_to_selection: bool,
     warn: Vec<String>,
-    busy: bool,
-    seq: u64,
     tags: Vec<String>,
     lang: String,
     show_filters: bool,
@@ -62,6 +68,8 @@ pub struct Pages {
     more_w: bool,
     daily_busy: bool,
     stats: Option<serde_json::Value>,
+    echo_artists: Option<Vec<be::EchoArtist>>,
+    echo_artists_loaded: Option<std::time::Instant>,
     stats_all: bool,
     missing: Option<Vec<String>>,
     // списки
@@ -107,7 +115,8 @@ pub struct Pages {
     imp_stop: Arc<AtomicBool>,
     // знакомство
     onb_step: i32,
-    onb_keys: Option<bool>,
+    onb_browser: Option<bool>,
+    browser_choice: Option<crate::ytdlp::Browser>,
     onb_tip: usize,
     onb_tastes: Vec<String>,
     onb_eq: [f32; 10],
@@ -133,15 +142,31 @@ fn day_key(off_days: i64) -> String { let d = std::time::SystemTime::now().durat
 
 impl SiloApp {
     /// После скачивания трека список «Загрузки» и сведения о папке перечитываются.
-    pub fn pages_reset_downloads(&mut self) { self.pages.dl_dir = None; self.pages.lists.remove("downloads"); }
+    pub fn pages_reset_downloads(&mut self) {
+        self.pages.dl_dir = None;
+        self.pages.downloads = None;
+        self.pages.downloads_revision += 1;
+        if self.pages.pl_virt == "dl" { self.pages.pl_reload = true; }
+    }
     /// Для снимков экрана: показать шаг знакомства.
-    pub fn demo_onboarding(&mut self, step: u8) { self.stage = false; self.show_q = false; self.show_l = false; self.karaoke = false; self.prefs.onboarded = false; self.pages.onb_keys = Some(false); self.pages.onb_step = step.into(); }
+    pub fn demo_onboarding(&mut self, step: u8) { self.stage = false; self.show_q = false; self.show_l = false; self.karaoke = false; self.prefs.onboarded = false; self.pages.onb_browser = Some(false); self.pages.onb_step = step.into(); }
     pub fn demo_query(&mut self, q: &str) { self.pages.q = q.into(); self.search_go(None, false); }
     pub fn demo_set_tab(&mut self, t: &str) { self.pages.set_tab = t.into(); }
     pub fn open_settings_tab(&mut self, t: &str) { self.pages.set_tab = t.into(); self.tab = Tab::Settings; }
-    pub fn demo_results(&self) -> Vec<Track> { self.pages.res.as_ref().map(|r| r.to_vec()).unwrap_or_default() }
-    pub fn demo_result_count(&self) -> usize { self.pages.res.as_ref().map(|r| r.len()).unwrap_or(0) }
-    pub fn demo_first_result(&self) -> Option<Track> { self.pages.res.as_ref().and_then(|r| r.first().cloned()) }
+    pub fn demo_results(&self) -> Vec<Track> {
+        self.pages.res.as_ref().map(|tracks| tracks.to_vec()).unwrap_or_default()
+    }
+    pub fn demo_search_sections(&self) -> (usize, usize, bool) {
+        let local = self.pages.res.iter().flat_map(|tracks| tracks.iter()).filter(|track| track.source == "local").count();
+        (local, self.demo_result_count() - local, self.pages.search.busy())
+    }
+    pub fn demo_result_count(&self) -> usize {
+        self.pages.res.as_ref().map_or(0, |tracks| tracks.len())
+    }
+    pub fn demo_search_selected(&self) -> Option<&str> { self.pages.search_selection.as_deref() }
+    pub fn demo_first_result(&self) -> Option<Track> {
+        self.pages.res.as_ref().and_then(|tracks| tracks.first().cloned())
+    }
     fn push(&mut self, a: Act) { self.pages.acts.push(a); }
 
     /// Загрузить данные страницы один раз (ключ — что грузим).
@@ -173,14 +198,29 @@ impl SiloApp {
         if shown.is_empty() { empty(ui, &pal, "search", crate::i18n::tr("noResults", en), &format!("«{filter}»"), |_| {}); return; }
         let cur_id = self.cur().map(|c| c.id.clone()).unwrap_or_default();
         let playing = self.ps.playing;
-        let ratings = self.ratings.clone();
-        let pls = self.playlists.clone();
+        let ratings = &self.ratings;
+        let pls = &self.playlists;
         let w = ui.available_width();
         let mut act: Option<Act> = None;
         let mut rate: Option<(Track, i32)> = None;
+        let mut section = None;
         for (k, &i) in shown.iter().take(limit).enumerate() {
             let t = &tracks[i];
+            if key == "search" {
+                let group = if i < self.pages.search_local_count || t.source == "local" { "downloaded" }
+                    else if t.source == "youtube" { "searchYouTubeMusic" } else { "searchOtherResults" };
+                if section != Some(group) {
+                    if section.is_some() { ui.add_space(8.0); }
+                    ui.label(RichText::new(crate::i18n::tr(group, en)).font(bold(14.0)).color(pal.fg));
+                    section = Some(group);
+                }
+            }
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click_and_drag());
+            let selected = key == "search" && self.pages.search_selection.as_deref() == Some(t.id.as_str());
+            if selected && self.pages.search_scroll_to_selection {
+                if !ui.is_rect_visible(rect) { ui.scroll_to_rect(rect, None); }
+                self.pages.search_scroll_to_selection = false;
+            }
             if !ui.is_rect_visible(rect) { continue; }
             // наведение по положению курсора, а не по виджету строки: иначе, когда курсор на кнопке лайка (она поверх строки),
             // строка теряет наведение, кнопки исчезают на следующем кадре и нажатие не срабатывает
@@ -189,6 +229,12 @@ impl SiloApp {
             let r = ratings.get(&t.id).copied().unwrap_or(0);
             let p = ui.painter().clone();
             if active { p.rect_filled(rect, CornerRadius::same(10), pal.acc_soft()); } else if hov { p.rect_filled(rect, CornerRadius::same(10), pal.hover()); }
+            if selected {
+                p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.acc), egui::StrokeKind::Inside);
+            }
+            if resp.has_focus() {
+                p.rect_stroke(rect.shrink(2.0), CornerRadius::same(8), Stroke::new(1.0, pal.focus_ring()), egui::StrokeKind::Inside);
+            }
             if let (Some(_), true) = (pl, low.is_empty()) {
                 resp.dnd_set_drag_payload((key.to_string(), i));
                 if let Some(from) = resp.dnd_release_payload::<(String, usize)>() { if from.0 == key && from.1 != i { if let Some(id) = pl { act = Some(Act::MovePl(id, from.1, i)); } } }
@@ -200,14 +246,15 @@ impl SiloApp {
                 x += 30.0;
             }
             let cr = Rect::from_min_size(Pos2::new(x, rect.top() + 8.0), Vec2::splat(40.0));
-            paint_cover(ui, &pal, &self.imgs, &t.image, cr, 6);
+            paint_cover(ui, &pal, &self.imgs, self.track_cover(t), cr, 6);
             if hov || active {
                 p.rect_filled(cr, CornerRadius::same(6), Color32::from_black_alpha(if hov { 110 } else { 70 }));
                 if active && !hov { bars(ui, &pal, cr.shrink(11.0), playing); } else { paint_icon(&p, cr.shrink(11.0), "play", Color32::WHITE, true); }
             }
             x += 52.0;
             let acts_w = if hov { 4.0 * 30.0 + 8.0 } else { 0.0 };
-            let tw = (rect.right() - x - 64.0 - acts_w).max(60.0);
+            let reserved = if w >= 460.0 { 4.0 * 30.0 + 8.0 } else { acts_w };
+            let tw = (rect.right() - x - 64.0 - reserved).max(60.0);
             let dim = r == -2;
             paint_trunc(ui, Pos2::new(x, rect.top() + 9.0), &t.name, bold(14.0), if dim { pal.mut_ } else if active { pal.acc } else { pal.fg }, tw, Align2::LEFT_TOP);
             // бейдж источника и исполнитель
@@ -236,7 +283,7 @@ impl SiloApp {
                 paint_icon(&p, Rect::from_center_size(Pos2::new(rect.right() - 74.0, rect.center().y), Vec2::splat(15.0)), ic, if r > 0 { pal.acc } else { pal.danger() }, r > 0);
             }
             resp.context_menu(|ui| { if let Some(a) = track_menu(ui, &pal, en, t, r, &pls, pl) { act = Some(a); } });
-            if resp.clicked() && act.is_none() && rate.is_none() { act = Some(Act::Play(Arc::new(tracks.to_vec()), i)); }
+            if resp.clicked() && act.is_none() && rate.is_none() { act = Some(Act::Play(tracks.clone(), i)); }
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         }
         if shown.len() > limit {
@@ -254,6 +301,18 @@ impl SiloApp {
         let has = list.as_ref().is_some_and(|l| !l.is_empty());
         if btn_off(ui, &pal, V::Primary, Some("play"), self.t("playAll"), has).clicked() { if let Some(l) = list { self.push(Act::Play(l.clone(), 0)); } }
         if btn_off(ui, &pal, V::Solid, Some("shuffle"), "", has).on_hover_text(self.t("shufflePlay")).clicked() { if let Some(l) = list { self.push(Act::Play(Arc::new(SiloApp::shuffle_list(l)), 0)); } }
+        if let Some(list) = list { self.download_all_button(ui, list, true); }
+    }
+
+    pub(crate) fn download_all_button(&mut self, ui: &mut Ui, tracks: &[Track], complete: bool) {
+        if !tracks.iter().any(be::can_download) { return; }
+        let label = match self.download_progress {
+            Some((done, total)) => format!("{} {done}/{total}", self.t("downloading")),
+            None => self.t("downloadAll").to_owned(),
+        };
+        if btn_off(ui, &self.pal, V::Solid, Some("download"), &label, complete && self.download_progress.is_none()).clicked() {
+            self.push(Act::DownloadAll(Arc::new(tracks.to_vec())));
+        }
     }
 
     // ---------- главная ----------
@@ -294,6 +353,7 @@ impl SiloApp {
             ui.add_space(6.0);
         }
         self.genre_chips(ui, 12);
+        self.home_echo_artists(ui);
         let h = self.pages.hist.clone();
         self.shelf(ui, self.t("recent"), h, Some(Tab::History));
         let l = self.pages.liked_shelf.clone();
@@ -332,6 +392,80 @@ impl SiloApp {
         self.stats_section(ui);
     }
 
+    fn home_echo_artists(&mut self, ui: &mut Ui) {
+        let fresh = self.pages.echo_artists_loaded.is_some_and(|at| at.elapsed().as_secs() < 90);
+        if !fresh && !self.pages.loading.contains("echo-artists") {
+            let backend = self.be.clone();
+            let favorites = self.prefs.artists.clone();
+            self.load_once("echo-artists", false, async move {
+                tokio::task::spawn_blocking(move || be::echo_artists(&backend, &favorites)).await.map_err(be::e)?
+            }, |app, result| {
+                app.pages.echo_artists_loaded = Some(std::time::Instant::now());
+                let mut artists = match result {
+                    Ok(artists) => artists,
+                    Err(error) => { crate::app::diag(&format!("Эхо по группе: {error}")); return; }
+                };
+                for artist in &mut artists {
+                    if let Some(old) = app.pages.echo_artists.as_ref().and_then(|old| old.iter().find(|old| old.seed.name == artist.seed.name)) {
+                        if artist.cover.is_empty() { artist.cover.clone_from(&old.cover); }
+                    }
+                }
+                let missing: Vec<_> = artists.iter().filter(|artist| artist.cover.is_empty()).map(|artist| artist.seed.name.clone()).collect();
+                app.pages.echo_artists = Some(artists);
+                let backend = app.be.clone();
+                if missing.is_empty() { return; }
+                app.load_once("echo-artist-covers", false, async move {
+                    let mut covers = Vec::new();
+                    for name in missing {
+                        if let Ok(cover) = be::echo_album_cover(&backend, &name).await { covers.push((name, cover)); }
+                    }
+                    covers
+                }, |app, covers| {
+                    if let Some(artists) = &mut app.pages.echo_artists {
+                        for (name, cover) in covers {
+                            if let Some(artist) = artists.iter_mut().find(|artist| artist.seed.name == name && artist.cover.is_empty()) {
+                                artist.cover = cover;
+                            }
+                        }
+                    }
+                });
+            });
+        }
+
+        let Some(artists) = &self.pages.echo_artists else { return };
+        let pal = self.pal;
+        if artists.is_empty() {
+            ui.label(RichText::new(self.t("echoArtistsEmpty")).color(pal.mut_));
+            return;
+        }
+
+        section_head(ui, &pal, self.t("echoArtists"), |_| {});
+        let gap = ui.spacing().item_spacing.x;
+        let width = ui.available_width();
+        let cols = ((width + gap) / (152.0 + gap)).floor().clamp(1.0, 4.0) as usize;
+        let tile = ((width - gap * (cols - 1) as f32) / cols as f32).max(1.0);
+        let mut selected = None;
+        for row in artists.chunks(cols) {
+            ui.horizontal(|ui| {
+                for artist in row {
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(tile, 96.0), Sense::click());
+                    paint_cover(ui, &pal, &self.imgs, &artist.cover, rect, 12);
+                    let shade = if response.hovered() { 106 } else { 145 };
+                    ui.painter().rect_filled(rect, CornerRadius::same(12), Color32::from_black_alpha(shade));
+                    paint_trunc(ui, Pos2::new(rect.left() + 12.0, rect.bottom() - 13.0), &artist.seed.name,
+                        bold(15.0), Color32::WHITE, (tile - 24.0).max(0.0), Align2::LEFT_BOTTOM);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !self.wave_starting, &artist.seed.name));
+                    if !self.wave_starting && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        selected = Some(artist.seed.clone());
+                    }
+                }
+            });
+        }
+        if let Some(artist) = selected {
+            self.push(Act::Wave(Some(self.prefs.tastes.clone()), Some(vec![artist])));
+        }
+    }
+
     fn load_missing(&mut self) {
         let b = self.be.clone();
         self.load_once("missing", self.pages.missing.is_some(), async move {
@@ -361,7 +495,7 @@ impl SiloApp {
     fn echo_hero(&mut self, ui: &mut Ui, kicker: &str) {
         let pal = self.pal;
         let w = ui.available_width();
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 132.0), Sense::hover());
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 112.0), Sense::click());
         // мягкий градиент от акцента
         let (a, b) = (mix(pal.panel, pal.acc, if self.wave { 0.32 } else { 0.18 }), pal.panel);
         // градиент внутри скруглённого прямоугольника: раньше квадратная заливка выступала за скруглённые углы
@@ -369,18 +503,27 @@ impl SiloApp {
         ui.painter().rect_stroke(r, CornerRadius::same(16), Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
         let pc = Pos2::new(r.left() + 66.0, r.center().y);
         let pr = Rect::from_center_size(pc, Vec2::splat(76.0));
-        let resp = ui.interact(pr, ui.id().with("hero"), Sense::click());
-        let h = ui.ctx().animate_bool(resp.id, resp.hovered());
+        let h = ui.ctx().animate_bool(resp.id, resp.hovered() && !self.wave_starting);
         ui.painter().circle_filled(pc, 38.0 + 2.0 * h, pal.acc);
-        if self.wave_starting { paint_spinner(ui, &pal, pr.shrink(22.0)); } else { paint_icon(ui.painter(), pr.shrink(24.0), if self.wave { "pause" } else { "play" }, pal.on_acc, true); }
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !self.wave_starting { if self.wave { self.stop_wave(); } else { self.start_wave(None, None); } }
+        if self.wave_starting { paint_spinner(ui, &pal, pr.shrink(22.0)); } else { paint_icon(ui.painter(), pr.shrink(24.0), "play", pal.on_acc, true); }
         let x = r.left() + 124.0;
-        ui.painter().text(Pos2::new(x, r.top() + 26.0), Align2::LEFT_CENTER, kicker.to_uppercase(), FontId::proportional(12.0), pal.acc);
-        let title = if self.wave_starting { self.t("echoBuilding") } else if self.wave { self.t("echoPlaying") } else { self.t("startEcho") };
-        ui.painter().text(Pos2::new(x, r.top() + 54.0), Align2::LEFT_CENTER, title, bold(22.0), pal.fg);
-        let sub = match (self.wave, self.cur()) { (true, Some(c)) => format!("{} · {}", c.name, c.artist), _ => self.t("echoPitch").to_string() };
-        let g = ui.painter().layout(sub, FontId::proportional(13.0), pal.mut_, r.right() - x - 20.0);
-        ui.painter().galley(Pos2::new(x, r.top() + 72.0), g, pal.mut_);
+        ui.painter().text(Pos2::new(x, r.top() + 38.0), Align2::LEFT_CENTER, kicker.to_uppercase(), FontId::proportional(12.0), pal.acc);
+        let title = self.t(if self.wave_starting { "echoBuilding" } else { "startEcho" });
+        paint_trunc(ui, Pos2::new(x, r.top() + 63.0), title, bold(22.0), pal.fg, (r.right() - x - 16.0).max(0.0), Align2::LEFT_CENTER);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !self.wave_starting, title));
+        if !self.wave_starting && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.start_wave(None, None);
+        }
+    }
+
+    pub(crate) fn track_cover<'a>(&'a self, track: &'a Track) -> &'a str {
+        let album = self.pages.echo_artists.as_ref().and_then(|artists| artists.iter().find(|artist| {
+            !artist.cover.is_empty() && artist.seed.name == track.artist.trim().trim_end_matches(" - Topic")
+        }));
+        match album {
+            Some(artist) if self.imgs.get(&self.ctx, &track.image).is_none() => &artist.cover,
+            _ => &track.image,
+        }
     }
 
     fn shelf(&mut self, ui: &mut Ui, title: &str, tracks: Option<Tracks>, more: Option<Tab>) {
@@ -397,7 +540,7 @@ impl SiloApp {
                     let h = ui.ctx().animate_bool(resp.id, resp.hovered());
                     if h > 0.0 { ui.painter().rect_filled(r.expand(4.0), CornerRadius::same(12), mix(Color32::TRANSPARENT, pal.hover(), h)); }
                     let cr = Rect::from_min_size(r.min, Vec2::splat(150.0));
-                    paint_cover(ui, &pal, &self.imgs, &t.image, cr, 10);
+                    paint_cover(ui, &pal, &self.imgs, self.track_cover(t), cr, 10);
                     if t.id == cur { ui.painter().rect_stroke(cr, CornerRadius::same(10), Stroke::new(2.0, pal.acc), egui::StrokeKind::Inside); }
                     if h > 0.05 {
                         let pc = cr.right_bottom() - Vec2::new(26.0, 26.0);
@@ -515,75 +658,73 @@ impl SiloApp {
         let pal = self.pal;
         let en = self.en();
         let now = ui.input(|i| i.time);
-        if self.pages.recent.is_none() { self.pages.recent = Some(be::get_setting(&self.be, "search_history".into()).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default()); }
+        let b = self.be.clone();
+        self.load_once("search_history", self.pages.recent.is_some(), async move {
+            search_history(&b)
+        }, |a, history| { a.pages.recent.get_or_insert(history); });
         page_head(ui, &pal, self.t("search"), "", |_| {});
         let before = self.pages.q.clone();
         let mut submit = false;
-        let field_rect;
+        let mut play_selected = false;
+        let mut move_selection = None;
         {
             let nf = self.pages.tags.len() + usize::from(!self.pages.lang.is_empty());
-            let row = ui.horizontal(|ui| {
-                let w = (ui.available_width() - 250.0).max(200.0);
-                let r = field(ui, &pal, &mut self.pages.q, crate::i18n::tr("searchPlaceholder", en), Some(if self.pages.busy { "refresh" } else { "search" }), w, "search-input");
+            let flt = if nf > 0 { format!("{} · {nf}", self.t("filters")) } else { self.t("filters").to_owned() };
+            let find = self.t("find");
+            ui.horizontal_wrapped(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let actions = text_galley_w(ui, &flt, 14.0)
+                    + ui.painter().layout_no_wrap(find.to_owned(), bold(15.0), pal.fg).size().x
+                    + 2.0 * (28.0 + 17.0 + 8.0 + gap);
+                let width = ui.available_width();
+                let w = if width >= actions + 140.0 { width - actions } else { width };
+                let search_id = egui::Id::new("search-input");
+                if ui.memory(|memory| memory.has_focus(search_id)) {
+                    ui.input_mut(|input| {
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) { move_selection = Some(1); }
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) { move_selection = Some(-1); }
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) { self.pages.search_selection = None; }
+                        submit = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                    });
+                }
+                let r = field(ui, &pal, &mut self.pages.q, crate::i18n::tr("searchPlaceholder", en), Some("search"), w, "search-input");
                 if self.pages.focus_search { r.request_focus(); self.pages.focus_search = false; }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.pages.sug_sel < 0 { submit = true; }
-                let flt = if nf > 0 { format!("{} · {nf}", crate::i18n::tr("filters", en)) } else { crate::i18n::tr("filters", en).to_string() };
-                if btn(ui, &pal, V::Solid, Some("settings"), &flt, self.pages.show_filters || nf > 0).clicked() { self.pages.show_filters = !self.pages.show_filters; }
-                if btn_off(ui, &pal, V::Primary, None, crate::i18n::tr("find", en), !self.pages.q.trim().is_empty() || nf > 0).clicked() { submit = true; }
-                r
+                if btn_sized(ui, &pal, V::Solid, Some("settings"), &flt, self.pages.show_filters || nf > 0, 38.0, true).clicked() { self.pages.show_filters = !self.pages.show_filters; }
+                if submit && self.pages.search_selection.is_some() && self.pages.q == before && !r.changed() {
+                    play_selected = true;
+                    submit = false;
+                    r.request_focus();
+                }
+                if btn_sized(ui, &pal, V::Primary, Some("search"), find, false, 38.0, !self.pages.q.trim().is_empty() || nf > 0).clicked() { submit = true; }
             });
-            field_rect = row.inner.rect;
         }
         let q = self.pages.q.trim().to_string();
-        if self.pages.q != before { self.pages.q_changed_at = now; self.pages.sug_sel = -1; }
-        // подсказки (Deezer) через 0,25 с и поиск при наборе через 0,7 с
+        if q != before.trim() {
+            self.pages.q_changed_at = Some(now);
+            self.pages.search.invalidate();
+            self.pages.res = None;
+            self.pages.search_local_count = 0;
+            self.pages.search_owns_queue = false;
+            self.pages.search_selection = None;
+            self.pages.warn.clear();
+        }
         let is_link = q.starts_with("http://") || q.starts_with("https://");
-        if q.chars().count() >= 2 && !is_link && now - self.pages.q_changed_at > 0.25 && self.pages.sug_for != q {
-            self.pages.sug_for = q.clone();
-            let b = self.be.clone();
-            let qq = q.clone();
-            self.spawn(async move { be::suggest_tracks(&b, qq).await }, { let q = q.clone(); move |a, r| { if a.pages.sug_for == q { a.pages.sug = r.unwrap_or_default(); } } });
+        if let Some(direction) = move_selection { self.move_search_selection(direction); }
+        if play_selected { self.play_search_selection(); }
+        if submit {
+            self.remember(&q);
+            self.search_go(None, false);
+        } else if let Some(changed_at) = self.pages.q_changed_at.filter(|_| q.chars().count() >= 2 && !is_link) {
+            let remaining = 0.55 - (now - changed_at);
+            if remaining <= 0.0 {
+                self.search_go(None, true);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
         }
-        if q.chars().count() < 2 { self.pages.sug.clear(); self.pages.sug_for.clear(); }
-        if q.chars().count() >= 2 && !is_link && now - self.pages.q_changed_at > 0.55 && self.pages.q_auto_done != q { self.pages.q_auto_done = q.clone(); self.search_go(None, true); }
-        if self.pages.q_changed_at > 0.0 && now - self.pages.q_changed_at < 1.2 { ui.ctx().request_repaint_after(std::time::Duration::from_millis(120)); }
-        // список подсказок под полем
-        let mut picked: Option<usize> = None;
-        if !self.pages.sug.is_empty() && ui.memory(|m| m.has_focus(egui::Id::new("search-input"))) {
-            let n = self.pages.sug.len().min(6) as i32;
-            ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowDown) { self.pages.sug_sel = (self.pages.sug_sel + 1) % n; }
-                if i.key_pressed(egui::Key::ArrowUp) { self.pages.sug_sel = if self.pages.sug_sel <= 0 { n - 1 } else { self.pages.sug_sel - 1 }; }
-                if i.key_pressed(egui::Key::Escape) { self.pages.sug.clear(); }
-            });
-            if self.pages.sug_sel >= 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)) { picked = Some(self.pages.sug_sel as usize); }
-            let sug = self.pages.sug.clone();
-            let sel = self.pages.sug_sel;
-            egui::Area::new(egui::Id::new("sug")).order(egui::Order::Foreground).fixed_pos(field_rect.left_bottom() + Vec2::new(0.0, 4.0)).show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.line)).corner_radius(10).inner_margin(6).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
-                    ui.set_width(field_rect.width() - 12.0);
-                    for (k, t) in sug.iter().take(6).enumerate() {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(field_rect.width() - 12.0, 48.0), Sense::click());
-                        if resp.hovered() || k as i32 == sel { ui.painter().rect_filled(r, CornerRadius::same(8), pal.hover()); }
-                        paint_cover(ui, &pal, &self.imgs, &t.image, Rect::from_min_size(r.min + Vec2::new(6.0, 6.0), Vec2::splat(36.0)), 6);
-                        paint_trunc(ui, r.min + Vec2::new(52.0, 7.0), &t.name, bold(13.5), pal.fg, r.width() - 90.0, Align2::LEFT_TOP);
-                        let sub = if t.album.is_empty() { t.artist.clone() } else { format!("{} · {}", t.artist, t.album) };
-                        paint_trunc(ui, r.min + Vec2::new(52.0, 26.0), &sub, FontId::proportional(12.0), pal.mut_, r.width() - 90.0, Align2::LEFT_TOP);
-                        paint_icon(ui.painter(), Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::splat(14.0)), "play", pal.mut_, true);
-                        if resp.clicked() { picked = Some(k); }
-                    }
-                });
-            });
-        }
-        if let Some(k) = picked {
-            let sug = std::mem::take(&mut self.pages.sug);
-            if let Some(t) = sug.get(k) { self.remember(&format!("{} {}", t.artist, t.name)); }
-            self.pages.sug_sel = -1;
-            self.push(Act::Play(Arc::new(sug), k));
-        }
-        if submit { self.pages.sug.clear(); let q2 = self.pages.q.clone(); self.remember(&q2); self.search_go(None, false); }
         if self.pages.show_filters {
             card(ui, &pal, ui.available_width(), |ui| {
+                ui.label(if en { "Jamendo filters apply when the search field is empty." } else { "Фильтры Jamendo применяются при пустом поле поиска." });
                 ui.horizontal(|ui| {
                     let cur = LANGS.iter().find(|l| l.0 == self.pages.lang).map(|l| l.1.to_string()).unwrap_or_else(|| format!("{}: {}", crate::i18n::tr("language", en), crate::i18n::tr("anyLang", en)));
                     egui::ComboBox::from_id_salt("lang").selected_text(cur).show_ui(ui, |ui| {
@@ -602,15 +743,28 @@ impl SiloApp {
                 });
             });
         }
-        for w in self.pages.warn.clone() { notice(ui, &pal, "alert", &w, |_| false); }
-        if self.pages.res.is_none() && !self.pages.busy {
+        let busy = self.pages.search.busy();
+        let (status, status_response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+        if busy || !self.pages.warn.is_empty() {
+            let icon = Rect::from_center_size(Pos2::new(status.left() + 8.0, status.center().y), Vec2::splat(16.0));
+            let label = if busy {
+                paint_spinner(ui, &pal, icon);
+                self.t("searchLoadingMusic")
+            } else {
+                paint_icon(ui.painter(), icon, "alert", pal.mut_, false);
+                &self.pages.warn[0]
+            };
+            paint_trunc(ui, Pos2::new(status.left() + 24.0, status.center().y), label,
+                FontId::proportional(12.5), pal.mut_, (status.width() - 24.0).max(0.0), Align2::LEFT_CENTER);
+            if !busy { status_response.on_hover_text(self.pages.warn.join("\n")); }
+        }
+        if self.pages.res.is_none() && !self.pages.search.busy() {
             let recent = self.pages.recent.clone().unwrap_or_default();
             if !recent.is_empty() {
-                let _ = now;
                 let mut clear = false;
                 section_head(ui, &pal, self.t("recentQ"), |ui| { if btn_sm(ui, &pal, V::Ghost, None, crate::i18n::tr("clear", en), false).clicked() { clear = true; } });
                 if clear { self.save_recent(vec![]); }
-                ui.horizontal_wrapped(|ui| { for r in &recent { if btn_sm(ui, &pal, V::Chip, Some("clock"), r, false).clicked() { self.pages.q = r.clone(); self.pages.q_changed_at = now; } } });
+                ui.horizontal_wrapped(|ui| { for r in &recent { if btn_sm(ui, &pal, V::Chip, Some("clock"), r, false).clicked() { self.pages.q = r.clone(); self.search_go(None, false); } } });
             }
             if !self.prefs.tastes.is_empty() {
                 section_head(ui, &pal, self.t("forYou"), |_| {});
@@ -625,19 +779,42 @@ impl SiloApp {
             }
             if recent.is_empty() && self.prefs.tastes.is_empty() { empty(ui, &pal, "search", self.t("searchEmptyT"), self.t("searchEmpty"), |_| {}); }
         }
-        if self.pages.busy && self.pages.res.is_none() { skeleton_rows(ui, &pal, 8); }
-        if let Some(r) = self.pages.res.clone() {
-            if r.is_empty() { empty(ui, &pal, "search", self.t("noResults"), self.t("noResultsHint"), |_| {}); } else {
-                self.track_list(ui, "search", &r, false, true, None);
-                ui.add_space(14.0);
-                ui.label(RichText::new(self.t("searchYtHint")).color(pal.mut_).size(12.5));
+        if let Some(tracks) = self.pages.res.clone().filter(|tracks| !tracks.is_empty()) {
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
+                self.download_all_button(ui, &tracks, !busy);
+            });
+            self.track_list(ui, "search", &tracks, false, true, None);
+        } else if !busy && self.pages.res.is_some() {
+            empty(ui, &pal, "search", self.t("noResults"), self.t("noResultsHint"), |_| {});
+        }
+    }
+
+    fn move_search_selection(&mut self, direction: isize) {
+        let Some(tracks) = self.pages.res.as_ref() else { return };
+        let limit = self.pages.lists.get("search").map_or(100, |list| list.limit);
+        let tracks = &tracks[..tracks.len().min(limit)];
+        if tracks.is_empty() { return; }
+        let next = match tracks.iter().position(|t| self.pages.search_selection.as_deref() == Some(t.id.as_str())) {
+            Some(index) => (index as isize + direction).clamp(0, tracks.len() as isize - 1) as usize,
+            None if direction < 0 => tracks.len() - 1,
+            None => 0,
+        };
+        self.pages.search_selection = Some(tracks[next].id.clone());
+        self.pages.search_scroll_to_selection = true;
+    }
+
+    fn play_search_selection(&mut self) {
+        let Some(id) = self.pages.search_selection.as_deref() else { return };
+        if let Some(tracks) = self.pages.res.as_ref() {
+            if let Some(index) = tracks.iter().position(|t| t.id == id) {
+                self.push(Act::Play(tracks.clone(), index));
             }
         }
     }
     fn remember(&mut self, x: &str) {
         let v = x.trim().to_string();
         if v.is_empty() || v.starts_with("http") { return; }
-        let mut r = self.pages.recent.clone().unwrap_or_default();
+        let mut r = self.pages.recent.clone().unwrap_or_else(|| search_history(&self.be));
         r.retain(|y| !y.eq_ignore_ascii_case(&v));
         r.insert(0, v);
         r.truncate(10);
@@ -648,14 +825,25 @@ impl SiloApp {
         self.pages.recent = Some(r);
     }
     fn search_go(&mut self, by_tags: Option<(Vec<String>, Option<String>)>, auto: bool) {
-        self.pages.seq += 1;
-        let my = self.pages.seq;
-        self.pages.busy = true;
         let q = self.pages.q.trim().to_string();
+        self.pages.q_changed_at = None;
+        let by_tags = by_tags.or_else(|| {
+            (q.is_empty() && (!self.pages.tags.is_empty() || !self.pages.lang.is_empty())).then(|| {
+                let lang = (!self.pages.lang.is_empty()).then(|| self.pages.lang.clone());
+                (self.pages.tags.clone(), lang)
+            })
+        });
+        let Some((my, cancel)) = self.pages.search.begin(by_tags.is_none().then_some(q.as_str()), auto) else { return };
+        self.pages.warn.clear();
+        self.pages.res = None;
+        self.pages.search_local_count = 0;
+        self.pages.search_owns_queue = false;
+        self.pages.search_selection = None;
+        if let Some(list) = self.pages.lists.get_mut("search") { list.limit = 100; }
         let b = self.be.clone();
         if by_tags.is_none() && (q.starts_with("https://") || q.starts_with("http://")) && ["soundcloud.com", "youtube.com", "youtu.be"].iter().any(|h| q.contains(h)) {
             self.spawn(async move { be::link_track(q).await }, move |a, r| {
-                if my == a.pages.seq { a.pages.busy = false; }
+                if !a.pages.search.finish(my) { return; }
                 match r { Ok(t) => { a.pages.res = Some(Arc::new(vec![t.clone()])); a.pages.warn.clear(); a.play(vec![t], 0, false); } Err(e) => a.err(e) }
             });
             return;
@@ -666,46 +854,52 @@ impl SiloApp {
             self.spawn(async move { be::search_all(&b, p).await.map(|r| (r.tracks, r.errors)) }, move |a, r| a.search_done(my, r));
             return;
         }
-        let _ = auto;
-        // текстовый поиск — только YouTube: в режиме yt-dlp через сам yt-dlp (без квоты), иначе YouTube Data API, а без ключа — Piped/Invidious
         let exe = self.ytdlp_exe();
         let online = self.online;
+        let publish_local = self.deferred_ui();
         self.spawn(async move {
-            let mut out: Vec<Track> = be::db(&b).search_downloads(&q).unwrap_or_default();
-            let mut errs = vec![];
-            if online && !q.is_empty() {
-                let yt: Result<Vec<Track>, String> = if let Some(exe) = exe {
-                    let q2 = q.clone();
-                    let r = tokio::task::spawn_blocking(move || crate::ytdlp::search(&exe, &q2, 20)).await.map_err(|e| e.to_string()).and_then(|x| x);
-                    match r {
-                        Ok(v) if !v.is_empty() => Ok(v),
-                        other => {
-                            // yt-dlp не сработал (YouTube поменялся, нет Node): берём бесплатные зеркала, они не тратят ни ключ, ни квоту
-                            match silo_core::ytmatch::free_search(&q, 0).await {
-                                Some((_, v)) => { errs.push(format!("yt-dlp: {}. Результаты из запасного источника. Попробуйте «Обновить yt-dlp» в Настройках.", other.err().unwrap_or_else(|| "ничего не нашёл".into()))); Ok(v.iter().map(|c| crate::ytdlp::yt_track(&c.vid, &c.title, &c.channel, c.duration)).collect()) }
-                                None => other,
-                            }
-                        }
-                    }
-                } else {
-                    let key = be::setting(&b, "youtube_api_key").unwrap_or_default();
-                    if !key.trim().is_empty() && be::ytdlp_mode().is_none() { be::yt_search(&b, key.trim(), &q, 20, 30 * 86400).await } else {
-                        match silo_core::ytmatch::free_search(&q, 0).await {
-                            Some((_, v)) => Ok(v.iter().map(|c| crate::ytdlp::yt_track(&c.vid, &c.title, &c.channel, c.duration)).collect()),
-                            None => Err("YouTube: нет ключа API, а бесплатные зеркала не ответили. Добавьте ключ в Настройках или включите режим yt-dlp.".into()),
-                        }
-                    }
-                };
-                match yt { Ok(v) => out.extend(v), Err(e) => errs.push(e) }
+            let mut local = be::db(&b).search_downloads(&q).unwrap_or_default();
+            local.retain(|track| std::path::Path::new(&track.audio).is_file());
+            be::drop_banned(&b, &mut local);
+            let local = Arc::new(local);
+            let display = local.clone();
+            publish_local(Box::new(move |a| {
+                if a.pages.search.is_pending(my) {
+                    a.pages.search_local_count = display.len();
+                    a.pages.res = Some(display);
+                }
+            }));
+            if !online || q.is_empty() || cancel.load(Relaxed) { return (local, vec![], vec![]); }
+            let mut tracks = match be::search_music_online(&b, exe, &q, cancel).await {
+                Ok(tracks) => tracks,
+                Err(error) => return (local, vec![], vec![error]),
+            };
+            be::drop_banned(&b, &mut tracks);
+            (local, tracks, vec![])
+        }, move |a, (local, mut online, warnings)| {
+            if !a.pages.search.is_pending(my) { return; }
+            a.pages.search_local_count = local.len();
+            let mut known: HashSet<_> = local.iter().map(|track| be::track_identity(&track.id).to_owned()).collect();
+            online.retain(|track| known.insert(be::track_identity(&track.id).to_owned()));
+            if a.pages.search_owns_queue && a.cur().is_some() {
+                let mut queued: HashSet<_> = a.queue.iter().map(|track| be::track_identity(&track.id).to_owned()).collect();
+                for track in &online {
+                    if queued.insert(be::track_identity(&track.id).to_owned()) { a.enqueue(track.clone(), false); }
+                }
             }
-            Ok::<_, String>((out, errs))
-        }, move |a, r| a.search_done(my, r));
+            let mut tracks = Arc::unwrap_or_clone(local);
+            tracks.extend(online);
+            a.search_done(my, Ok((tracks, warnings)));
+        });
     }
     fn search_done(&mut self, my: u64, r: Result<(Vec<Track>, Vec<String>), String>) {
-        if my != self.pages.seq { return; }
-        self.pages.busy = false;
+        if !self.pages.search.finish(my) { return; }
         match r {
-            Ok((mut v, e)) => { be::drop_banned(&self.be, &mut v); self.pages.res = Some(Arc::new(v)); for x in &e { crate::app::diag(x); } self.pages.warn = if self.prefs.show_errors { e } else { vec![] }; if let Some(l) = self.pages.lists.get_mut("search") { l.limit = 100; } }
+            Ok((v, e)) => {
+                for x in &e { crate::app::diag(x); }
+                self.pages.warn = if self.prefs.show_errors || v.is_empty() { e } else { vec![] };
+                self.pages.res = Some(Arc::new(v));
+            }
             Err(e) => self.err(e),
         }
     }
@@ -779,35 +973,6 @@ impl SiloApp {
     }
 
     // ---------- Эхо ----------
-    pub fn page_echo(&mut self, ui: &mut Ui) {
-        let pal = self.pal;
-        let en = self.en();
-        self.load_missing();
-        page_head(ui, &pal, self.t("echo"), self.t("echoHelp"), |_| {});
-        self.echo_hero(ui, crate::i18n::tr("echo", en));
-        if let Some(m) = self.pages.missing.clone().filter(|m| !m.is_empty()) {
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("{}: {}. {}", self.t("echoNoKeys"), m.iter().map(|x| src_name(x, en)).collect::<Vec<_>>().join(", "), self.t("echoNoKeysHint"))).color(pal.mut_));
-        }
-        section_head(ui, &pal, self.t("diversityTitle"), |_| {});
-        self.diversity_chips(ui);
-        ui.label(RichText::new(self.t("diversityNote")).color(pal.mut_).size(12.5));
-        self.genre_chips(ui, 16);
-        let up = self.upcoming();
-        if self.wave && !up.is_empty() {
-            section_head(ui, &pal, self.t("upNext"), |_| {});
-            let l: Tracks = Arc::new(up.into_iter().take(20).collect());
-            self.track_list(ui, "echo-up", &l, false, true, None);
-        }
-        if !self.wave && self.cur().is_none() {
-            let mut go = false;
-            empty(ui, &pal, "echo", self.t("echoIdleT"), self.t("echoIdle"), |ui| { if btn(ui, &pal, V::Solid, None, crate::i18n::tr("playLiked", en), false).clicked() { go = true; } });
-            if go {
-                let l = be::liked_tracks(&self.be).unwrap_or_default();
-                if l.is_empty() { self.toast(self.t("noLikedYet"), ToastKind::Info); } else { self.play(SiloApp::shuffle_list(&l), 0, false); }
-            }
-        }
-    }
     fn diversity_chips(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let en = self.en();
@@ -856,7 +1021,12 @@ impl SiloApp {
     pub fn page_downloads(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let b = self.be.clone();
-        self.load_once("downloads", self.pages.downloads.is_some(), async move { be::list_downloads(&b) }, |a, r| a.pages.downloads = Some(Arc::new(r.unwrap_or_default().into_iter().map(|x| x.0).collect())));
+        let revision = self.pages.downloads_revision;
+        self.load_once("downloads", self.pages.downloads.is_some(), async move { be::list_downloads(&b) }, move |a, r| {
+            if a.pages.downloads_revision == revision {
+                a.pages.downloads = Some(Arc::new(r.unwrap_or_default().into_iter().map(|x| x.0).collect()));
+            }
+        });
         let d = self.pages.downloads.clone();
         let sub = d.as_ref().filter(|x| !x.is_empty()).map(|x| summary(self.en(), x)).unwrap_or_else(|| self.t("downloadsHint").into());
         page_head(ui, &pal, self.t("downloads"), &sub, |ui| self.play_buttons(ui, &d));
@@ -916,10 +1086,15 @@ impl SiloApp {
             if let Some(id) = self.pages.pl_sel {
                 self.pages.loading.insert("pl");
                 let b = self.be.clone();
-                self.spawn(async move { be::playlist_tracks(&b, id) }, |a, r| { a.pages.loading.remove("pl"); a.pages.pl_tracks = Some(Arc::new(r.unwrap_or_default())); });
+                self.spawn(async move { be::playlist_tracks(&b, id) }, move |a, r| {
+                    a.pages.loading.remove("pl");
+                    if a.pages.pl_sel == Some(id) { a.pages.pl_tracks = Some(Arc::new(r.unwrap_or_default())); }
+                });
             } else if !self.pages.pl_virt.is_empty() {
                 self.pages.loading.insert("pl");
                 let (b, k) = (self.be.clone(), self.pages.pl_virt.clone());
+                let selected = k.clone();
+                let revision = self.pages.downloads_revision;
                 self.spawn(async move {
                     match k.as_str() {
                         "top" => be::stats(&b).map(|s| s["all"]["tracks"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| serde_json::from_value(x["track"].clone()).ok()).collect()).unwrap_or_default(),
@@ -927,7 +1102,12 @@ impl SiloApp {
                         "dl" => be::list_downloads(&b).unwrap_or_default().into_iter().map(|x| x.0).collect(),
                         _ => { let recent: HashSet<String> = be::history(&b).unwrap_or_default().into_iter().take(300).map(|x| x.id).collect(); be::liked_tracks(&b).unwrap_or_default().into_iter().filter(|x| !recent.contains(&x.id)).collect() }
                     }
-                }, |a, r: Vec<Track>| { a.pages.loading.remove("pl"); a.pages.pl_tracks = Some(Arc::new(r)); });
+                }, move |a, r: Vec<Track>| {
+                    a.pages.loading.remove("pl");
+                    if a.pages.pl_sel.is_none() && a.pages.pl_virt == selected && (selected != "dl" || a.pages.downloads_revision == revision) {
+                        a.pages.pl_tracks = Some(Arc::new(r));
+                    }
+                });
             }
         }
         let total = ui.available_width();
@@ -1159,7 +1339,7 @@ impl SiloApp {
         page_head(ui, &pal, self.t("settings"), "", |_| {});
         if self.pages.set_tab.is_empty() { self.pages.set_tab = "look".into(); }
         ui.horizontal_wrapped(|ui| {
-            for (k, key, ic) in [("look", "setLook", "sun"), ("taste", "setTaste", "heart"), ("play", "playbackTitle", "play"), ("sound", "setSound", "eq"), ("yt", "ytMode", "video"), ("keys", "keysTitle", "key"), ("data", "setData", "database"), ("help", "setHelp", "help")] {
+            for (k, key, ic) in [("look", "setLook", "sun"), ("taste", "setTaste", "heart"), ("play", "playbackTitle", "play"), ("sound", "setSound", "eq"), ("yt", "ytMode", "video"), ("keys", "keysTitle", "key"), ("game", "gameMode", "key"), ("data", "setData", "database"), ("help", "setHelp", "help")] {
                 if btn_sm(ui, &pal, V::Chip, Some(ic), crate::i18n::tr(key, en), self.pages.set_tab == k).clicked() { self.pages.set_tab = k.into(); }
             }
         });
@@ -1194,22 +1374,25 @@ impl SiloApp {
                             ui.selectable_value(&mut self.prefs.lang, "en".into(), "English");
                         });
                     });
-                    sw(ui, &pal, &mut self.prefs.show_video, crate::i18n::tr("showVideo", en), "");
+                    let clips = self.prefs.clips_enabled;
+                    sw(ui, &pal, &mut self.prefs.clips_enabled, crate::i18n::tr("clipsEnabled", en), crate::i18n::tr("clipsEnabledHint", en));
+                    ui.add_enabled_ui(self.prefs.clips_enabled, |ui| {
+                        sw(ui, &pal, &mut self.prefs.show_video, crate::i18n::tr("showVideo", en), "");
+                    });
+                    if clips != self.prefs.clips_enabled {
+                        ui.ctx().request_repaint();
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(450));
+                    }
                     sw(ui, &pal, &mut self.prefs.autostart, crate::i18n::tr("autostartOpt", en), "");
                     sw(ui, &pal, &mut self.prefs.tray, crate::i18n::tr("tray", en), "");
                 });
             }
             "taste" => {
-                h3(ui, &pal, self.t("tastesTitle"));
-                let mut tastes = self.prefs.tastes.clone();
-                if self.taste_picker(ui, &mut tastes) { self.prefs.tastes = tastes; }
-                ui.label(RichText::new(self.t("tastesNote")).color(pal.mut_).size(12.5));
                 h3(ui, &pal, self.t("artistsTitle"));
                 let mut arts = self.prefs.artists.clone();
                 if self.artist_picker(ui, &mut arts) { self.prefs.artists = arts; }
                 h3(ui, &pal, self.t("diversityTitle"));
                 self.diversity_chips(ui);
-                ui.label(RichText::new(self.t("diversityNote")).color(pal.mut_).size(12.5));
                 ui.add_space(8.0);
                 let mut reset = false;
                 card(ui, &pal, ui.available_width(), |ui| {
@@ -1292,12 +1475,13 @@ impl SiloApp {
                 ui.label(RichText::new(self.t("fxOnly")).color(pal.mut_).size(12.5));
             }
             "yt" => self.settings_yt(ui),
+            "game" => self.settings_game(ui),
             "keys" => self.keys_ui(ui),
             "data" => self.settings_data(ui),
             _ => {
                 h3(ui, &pal, self.t("hotkeysTitle"));
                 card(ui, &pal, ui.available_width(), |ui| {
-                    let keys: [(&str, &str); 21] = [("hkPlay", "Space"), ("hkNext", "Ctrl + →"), ("hkPrev", "Ctrl + ←"), ("hkSeek", "← →"), ("hkVol", "↑ ↓"), ("hkMute", "M"), ("hkLike", "L"), ("shuffle", "S"), ("repeat", "R"), ("queue", "Q"), ("lyrics", "T"), ("karaoke", "K"), ("video", "V"), ("search", "Ctrl + F"), ("search", "/"), ("settings", "Ctrl + ,"), ("hkTabs", "Ctrl + 1…9"), ("hkGlobal", "Ctrl + Alt + Space"), ("hkGlobalSkip", "Ctrl + Alt + ← →"), ("hkMove", "перетаскивание"), ("hkMenu", "ПКМ")];
+                    let keys: [(&str, &str); 19] = [("hkPlay", "Space"), ("hkNext", "Ctrl + →"), ("hkPrev", "Ctrl + ←"), ("hkSeek", "← →"), ("hkVol", "↑ ↓"), ("hkMute", "M"), ("hkLike", "L"), ("shuffle", "S"), ("repeat", "R"), ("queue", "Q"), ("lyrics", "T"), ("karaoke", "K"), ("video", "V"), ("search", "Ctrl + F"), ("search", "/"), ("settings", "Ctrl + ,"), ("hkTabs", "Ctrl + 1…9"), ("hkMove", "перетаскивание"), ("hkMenu", "ПКМ")];
                     egui::Grid::new("keys").num_columns(2).spacing([40.0, 8.0]).show(ui, |ui| {
                         for (k, v) in keys { ui.label(crate::i18n::tr(k, en)); ui.label(RichText::new(v).monospace().color(pal.acc)); ui.end_row(); }
                     });
@@ -1330,8 +1514,8 @@ impl SiloApp {
             });
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(t(
-                "Постоянный режим: пока «Средний» включён, два следующих трека заранее скачиваются, улучшаются нейросетью и играют из кэша. Apollo восстанавливает музыку после сжатия (mp3, AAC, Opus): достраивает срезанный верх. Это не настоящий битрейт, а правдоподобная реконструкция: оцените на слух. Работает в режиме «Библиотека yt-dlp», для своих файлов и Jamendo. Не нужна — не скачивайте.",
-                "A permanent mode: while Medium is on, the next two tracks are downloaded ahead, enhanced by the neural network and played from the cache. Apollo restores music after compression (mp3, AAC, Opus) by rebuilding the cut-off highs. It is not a real bitrate but a plausible reconstruction: judge it by ear. Works in yt-dlp library mode, for your own files and Jamendo. Do not download it if you do not need it.")).color(pal.mut_).size(12.5)).wrap());
+                "Apollo обрабатывает доступные файлы следующих треков в фоне. Если обработанная версия готова к началу трека, Silo играет её из кэша. Модель оценивает потерянные при сжатии детали, результат можно сравнить на слух.",
+                "Apollo processes available files for upcoming tracks in the background. Silo uses the enhanced file if it is ready when the track starts. The model estimates details lost to compression, so you can compare the result by ear.")).color(pal.mut_).size(12.5)).wrap());
             ui.add_space(8.0);
             match &st {
                 Install::Missing | Install::Failed(_) => {
@@ -1389,9 +1573,85 @@ impl SiloApp {
         });
     }
 
+    fn settings_game(&mut self, ui: &mut Ui) {
+        use crate::game_mode::{Corner, Monitor, ACTIONS};
+        let pal = self.pal;
+        let en = self.en();
+        let t = |key| crate::i18n::tr(key, en);
+        let mut cycle = false;
+        let old = self.prefs.game.island;
+        card(ui, &pal, ui.available_width(), |ui| {
+            set_row(ui, &pal, t("gameCycleView"), t("gameModeHint"), |ui| {
+                cycle = btn_sm(ui, &pal, V::Solid, None, t("gameShowIsland"), false).clicked();
+            });
+
+            let island = &mut self.prefs.game.island;
+            h3(ui, &pal, t("gameIsland"));
+            ui.label(RichText::new(t("gameIslandHint")).color(pal.mut_).size(12.0));
+                set_row(ui, &pal, t("gameMonitor"), "", |ui| {
+                    let choices = [(Monitor::Foreground, "gameMonitorActive"), (Monitor::Primary, "gameMonitorPrimary")];
+                    let label = choices.iter().find(|(monitor, _)| *monitor == island.monitor).unwrap().1;
+                    egui::ComboBox::from_id_salt("game-monitor").selected_text(t(label)).show_ui(ui, |ui| {
+                        for (monitor, label) in choices { ui.selectable_value(&mut island.monitor, monitor, t(label)); }
+                    });
+                });
+                set_row(ui, &pal, t("gameCorner"), "", |ui| {
+                    let corners = [(Corner::TopLeft, "gameTopLeft"), (Corner::TopRight, "gameTopRight"), (Corner::BottomLeft, "gameBottomLeft"), (Corner::BottomRight, "gameBottomRight")];
+                    let label = corners.iter().find(|(corner, _)| *corner == island.corner).unwrap().1;
+                    egui::ComboBox::from_id_salt("game-corner").selected_text(t(label)).show_ui(ui, |ui| {
+                        for (corner, label) in corners { ui.selectable_value(&mut island.corner, corner, t(label)); }
+                    });
+                });
+                set_row(ui, &pal, t("gameOpacity"), "", |ui| {
+                    ui.add(egui::Slider::new(&mut island.opacity, 45..=100).suffix("%"));
+                });
+        });
+        if old != self.prefs.game.island {
+            ui.ctx().request_repaint();
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(450));
+        }
+
+        h3(ui, &pal, t("gameGlobalKeys"));
+        let drafts = self.pages.game_bindings.get_or_insert_with(|| self.prefs.game.bindings.clone());
+        let mut save = None;
+        card(ui, &pal, ui.available_width(), |ui| {
+            ui.label(RichText::new(t("gameKeysHint")).size(12.0).color(pal.mut_));
+            for action in ACTIONS {
+                let index = action as usize;
+                let id = format!("game-binding-{index}");
+                let hint = self.plat.hotkeys.errors[index].as_ref().map(|error| error.message(en));
+                set_row(ui, &pal, t(action.label()), hint.as_deref().unwrap_or(""), |ui| {
+                    ui.horizontal(|ui| {
+                        field(ui, &pal, &mut drafts[index], t("gameUnassigned"), None, 135.0, &id);
+                        if btn_sm(ui, &pal, V::Ghost, None, t("gameSaveBinding"), false).clicked() {
+                            save = Some(action);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(action) = save {
+            let index = action as usize;
+            let value = drafts[index].trim().to_owned();
+            match self.plat.hotkeys.replace(action, &value) {
+                Ok(()) => {
+                    self.prefs.game.bindings[index] = value.clone();
+                    drafts[index] = value;
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(450));
+                }
+                Err(error) => self.toast(error.message(en), ToastKind::Error),
+            }
+        }
+        if cycle {
+            self.cycle_game_view();
+        }
+    }
+
     fn settings_yt(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let en = self.en();
+        h3(ui, &pal, self.t("networkTitle"));
+        ui.label(self.t("networkHint"));
         h3(ui, &pal, self.t("ytMode"));
         card(ui, &pal, ui.available_width(), |ui| {
             for (m, k, h) in [("ytdlp", "ytModeDlp", "ytModeDlpHint"), ("embed", "ytModeEmbed", "ytModeEmbedHint")] {
@@ -1427,8 +1687,8 @@ impl SiloApp {
                 }
                 match &self.ytdlp_ok { Some(Ok(s)) => { ui.label(RichText::new(s).color(pal.ok())); } Some(Err(e)) => { ui.label(RichText::new(e).color(pal.danger())); } None => {} }
                 if self.ytdlp_exe().is_some() && btn(ui, &pal, V::Solid, Some("refresh"), crate::i18n::tr("ytDlpUpdate", en), false).clicked() { self.update_ytdlp(); }
+                self.youtube_browser_ui(ui, false);
                 ui.add_space(6.0);
-                sw(ui, &pal, &mut self.prefs.ytdlp_video, crate::i18n::tr("ytDlpVideo", en), "");
                 sw(ui, &pal, &mut self.prefs.show_errors, if en { "Show error messages (for developers)" } else { "Показывать сообщения об ошибках (для разработчика)" }, if en { "Errors are always written to diag.log in the app data folder" } else { "Ошибки всегда пишутся в diag.log в папке данных приложения" });
 
             });
@@ -1443,10 +1703,10 @@ impl SiloApp {
         h3(ui, &pal, self.t("storageTitle"));
         card(ui, &pal, ui.available_width(), |ui| {
             ui.label(RichText::new(crate::i18n::tr("dlFolderT", en)).strong());
-            ui.label(RichText::new(format!("{}: {:.1} MB · {}", crate::i18n::tr("dlInfo", en), self.pages.dl_info.0 as f64 / 1048576.0, self.pages.dl_info.1)).color(pal.mut_).size(12.5));
-            ui.horizontal(|ui| {
-                let mut d = self.pages.dl_dir.clone().unwrap_or_default();
-                field(ui, &pal, &mut d, crate::i18n::tr("dlDir", en), Some("folder"), (ui.available_width() - 200.0).max(200.0), "dl-dir");
+            ui.add(egui::Label::new(RichText::new(format!("{}: {:.1} MB · {}", crate::i18n::tr("dlInfo", en), self.pages.dl_info.0 as f64 / 1048576.0, self.pages.dl_info.1)).color(pal.mut_).size(12.5)).wrap());
+            let mut d = self.pages.dl_dir.clone().unwrap_or_default();
+            field(ui, &pal, &mut d, crate::i18n::tr("dlDir", en), Some("folder"), ui.available_width(), "dl-dir");
+            ui.horizontal_wrapped(|ui| {
                 if btn(ui, &pal, V::Solid, None, "…", false).clicked() { if let Some(p) = rfd::FileDialog::new().pick_folder() { d = p.display().to_string(); } }
                 if btn(ui, &pal, V::Solid, Some("folder"), if en { "Open folder" } else { "Открыть папку" }, false).clicked() {
                     let dir = if d.trim().is_empty() { be::download_dir(&self.be).ok() } else { Some(std::path::PathBuf::from(&d)) };
@@ -1457,22 +1717,22 @@ impl SiloApp {
                     self.pages.dl_info = be::downloads_info(&self.be).unwrap_or_default();
                     self.toast(self.t("saved"), ToastKind::Ok);
                 }
-                self.pages.dl_dir = Some(d);
             });
+            self.pages.dl_dir = Some(d);
             ui.add_space(10.0);
             ui.label(RichText::new(crate::i18n::tr("folder", en)).strong());
-            ui.label(RichText::new(crate::i18n::tr("folderHint", en)).color(pal.mut_).size(12.5));
-            ui.horizontal(|ui| {
-                let mut f = self.pages.folder.clone().unwrap_or_default();
-                field(ui, &pal, &mut f, "C:\\Users\\...\\Music", Some("music"), (ui.available_width() - 200.0).max(200.0), "music-folder");
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tr("folderHint", en)).color(pal.mut_).size(12.5)).wrap());
+            let mut f = self.pages.folder.clone().unwrap_or_default();
+            field(ui, &pal, &mut f, "C:\\Users\\...\\Music", Some("music"), ui.available_width(), "music-folder");
+            ui.horizontal_wrapped(|ui| {
                 if btn(ui, &pal, V::Solid, None, "…", false).clicked() { if let Some(p) = rfd::FileDialog::new().pick_folder() { f = p.display().to_string(); } }
                 if self.pages.scan_busy { spinner(ui, &pal, 18.0); } else if btn_off(ui, &pal, V::Solid, None, crate::i18n::tr("scan", en), !f.trim().is_empty()).clicked() {
                     self.pages.scan_busy = true;
                     let (b, p) = (self.be.clone(), f.clone());
                     self.spawn(async move { be::scan_folder(&b, p).await }, |a, r| { a.pages.scan_busy = false; a.pages.downloads = None; match r { Ok(n) => a.toast(format!("{}: {n}", a.t("scanned")), ToastKind::Ok), Err(e) => a.err(e) } });
                 }
-                self.pages.folder = Some(f);
             });
+            self.pages.folder = Some(f);
         });
         ui.label(RichText::new(self.t("cacheNote")).color(pal.mut_).size(12.5));
         // перенос из основной версии
@@ -1562,7 +1822,7 @@ impl SiloApp {
                 ["Необязательно. Silo будет отправлять в ваш профиль ListenBrainz, что вы дослушали (скробблинг). Без токена ничего никуда не уходит.", "Optional. Silo will send what you finished listening to your ListenBrainz profile (scrobbling). Without a token nothing is sent."],
                 [&["Войдите на listenbrainz.org.", "Откройте Настройки и скопируйте User token."], &["Sign in at listenbrainz.org.", "Open Settings and copy the User token."]]),
             ("YouTube", "https://console.cloud.google.com/apis/library/youtube.googleapis.com", &[("youtube_api_key", "YouTube Data API key", true)],
-                ["Нужен, чтобы искать видео и плейлисты на YouTube. По умолчанию они играют внутри окна официальным плеером YouTube.", "Needed to search YouTube videos and playlists. By default they play inside the window in the official YouTube player."],
+                ["Необязательный ключ для поиска через YouTube Data API в режиме «Чистый YouTube».", "An optional key for searches through the YouTube Data API in Pure YouTube mode."],
                 [&["Откройте console.cloud.google.com и войдите в аккаунт Google.", "Создайте проект, затем на странице «YouTube Data API v3» нажмите «Включить».", "Откройте «Учётные данные» → «Создать учётные данные» → «Ключ API» и скопируйте ключ."], &["Open console.cloud.google.com and sign in with Google.", "Create a project, then on the “YouTube Data API v3” page click Enable.", "Go to Credentials → Create credentials → API key and copy the key."]]),
             ("SoundCloud", "https://soundcloud.com/you/apps", &[("soundcloud_client_id", "SoundCloud client_id", false), ("soundcloud_client_secret", "SoundCloud client_secret", true)],
                 ["Нужен для поиска треков и подборок SoundCloud. Играют во встроенном плеере SoundCloud, без скачивания и эквалайзера. Необязателен.", "Needed to search SoundCloud tracks and playlists. They play in the embedded SoundCloud player, without downloads or the equalizer. Optional."],
@@ -1731,12 +1991,50 @@ impl SiloApp {
         changed
     }
 
+    fn youtube_browser_ui(&mut self, ui: &mut Ui, onboarding: bool) {
+        use crate::ytdlp::{self, Browser};
+
+        let pal = self.pal;
+        let en = self.en();
+        let connected = ytdlp::browser_session();
+        ui.label(RichText::new(self.t("ytDlpBrowserConsent")).color(pal.mut_));
+        ui.horizontal_wrapped(|ui| {
+            for browser in Browser::ALL {
+                if btn_sm(ui, &pal, V::Chip, None, browser.label(en), self.pages.browser_choice.or(connected).or(self.prefs.ytdlp_browser) == Some(browser)).clicked() {
+                    self.pages.browser_choice = Some(browser);
+                }
+            }
+        });
+        let selected = self.pages.browser_choice.or(connected).or(self.prefs.ytdlp_browser);
+        if selected == Some(Browser::Yandex) {
+            ui.label(RichText::new(self.t("ytDlpYandexExperimental")).color(pal.mut_));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(browser) = selected.filter(|browser| onboarding || connected != Some(*browser)) {
+                if btn(ui, &pal, V::Primary, None, self.t("ytDlpBrowserAllow"), false).clicked() {
+                    ytdlp::set_browser_session(Some(browser));
+                    self.prefs.ytdlp_browser = Some(browser);
+                    self.pages.browser_choice = None;
+                    if onboarding { self.pages.onb_browser = Some(false); }
+                    else { self.retry_failed_ytdlp(); }
+                }
+            }
+            if let Some(browser) = connected.filter(|_| !onboarding) {
+                ui.label(format!("{} {}", self.t("ytDlpBrowserConnected"), browser.label(en)));
+                if btn(ui, &pal, V::Ghost, None, self.t("ytDlpBrowserOff"), false).clicked() {
+                    ytdlp::set_browser_session(None);
+                    self.prefs.ytdlp_browser = None;
+                    self.pages.browser_choice = None;
+                }
+            }
+        });
+    }
     // ---------- знакомство (первый запуск) ----------
     pub fn onboarding(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let redo = self.pages.onb_redo;
-        // ключи сервисов вводятся только в Настройках, на первом запуске их не спрашиваем
-        if self.pages.onb_keys.is_none() { self.pages.onb_keys = Some(false); if redo { self.pages.onb_step = 2; } }
+        // Выбор браузера обязателен при первом запуске и пропускается при повторной настройке.
+        if self.pages.onb_browser.is_none() { self.pages.onb_browser = Some(!redo); if redo { self.pages.onb_step = 2; } }
         let en = self.en();
         let area = ui.available_rect_before_wrap();
         let w = 760.0f32.min(area.width() - 40.0);
@@ -1748,26 +2046,20 @@ impl SiloApp {
                     ui.set_width(w - 56.0);
                     ui.vertical(|ui| {
                     ui.set_width(w - 56.0);
-                    if self.pages.onb_keys == Some(true) {
-                        ui.label(RichText::new(if en { "Connect music services" } else { "Подключите музыкальные сервисы" }).font(bold(24.0)));
+                    if self.pages.onb_browser == Some(true) {
+                        ui.label(RichText::new(self.t("ytDlpBrowser")).font(bold(24.0)));
                         ui.horizontal(|ui| {
                             if btn_sm(ui, &pal, V::Chip, None, "Русский", !en).clicked() { self.prefs.lang = "ru".into(); }
                             if btn_sm(ui, &pal, V::Chip, None, "English", en).clicked() { self.prefs.lang = "en".into(); }
                         });
-                        ui.label(RichText::new(if en { "Below you can download free music from open libraries. YouTube and SoundCloud play by pasted link without keys; for search inside them add a free key. Everything plays inside the app. You can change this later in Settings." } else { "Ниже можно скачать бесплатную музыку из открытых библиотек. YouTube и SoundCloud играют по вставленной ссылке без ключей; для поиска внутри них добавьте бесплатный ключ. Вся музыка играет внутри приложения. Позже всё можно изменить в Настройках." }).color(pal.mut_));
                         ui.add_space(8.0);
-                        self.keys_ui(ui);
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if btn(ui, &pal, V::Ghost, None, crate::i18n::tr("skip", en), false).clicked() { self.pages.onb_keys = Some(false); }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if btn(ui, &pal, V::Primary, None, crate::i18n::tr("continue", en), false).clicked() { self.pages.onb_keys = Some(false); } });
-                        });
+                        self.youtube_browser_ui(ui, true);
                         return;
                     }
                     // полоска шагов знакомства (текущий шаг подсвечен)
                     {
-                        let total = 8usize;
-                        let cur = if self.pages.onb_step < 4 { self.pages.onb_step.max(0) as usize } else { 4 + self.pages.onb_tip.min(3) as usize };
+                        let total = 7usize;
+                        let cur = if self.pages.onb_step < 3 { self.pages.onb_step.max(0) as usize } else { 3 + self.pages.onb_tip.min(3) as usize };
                         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
                         let g = 6.0;
                         let sw = (r.width() - g * (total as f32 - 1.0)) / total as f32;
@@ -1818,21 +2110,6 @@ impl SiloApp {
                             });
                         }
                         2 => {
-                            ui.label(RichText::new(crate::i18n::tr("tastesQ", en)).font(bold(24.0)));
-                            ui.label(RichText::new(crate::i18n::tr("tastesHint", en)).color(pal.mut_));
-                            ui.add_space(8.0);
-                            let mut v = self.pages.onb_tastes.clone();
-                            if self.taste_picker(ui, &mut v) { self.pages.onb_tastes = v; }
-                            ui.add_space(12.0);
-                            ui.horizontal(|ui| {
-                                if btn(ui, &pal, V::Ghost, None, crate::i18n::tr("skip", en), false).clicked() { self.pages.onb_tastes.clear(); self.pages.onb_step = 3; }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if btn_off(ui, &pal, V::Primary, None, crate::i18n::tr("onbNext", en), !self.pages.onb_tastes.is_empty()).clicked() { self.pages.onb_step = 3; }
-                                    if icon_btn(ui, &pal, "back", 32.0, false, crate::i18n::tr("back", en)).clicked() { self.pages.onb_step = 1; }
-                                });
-                            });
-                        }
-                        3 => {
                             ui.label(RichText::new(crate::i18n::tr("artistsQ", en)).font(bold(24.0)));
                             ui.label(RichText::new(crate::i18n::tr("artistsHint", en)).color(pal.mut_));
                             ui.add_space(8.0);
@@ -1844,7 +2121,7 @@ impl SiloApp {
                                 if btn(ui, &pal, V::Ghost, None, crate::i18n::tr("skip", en), false).clicked() { next = Some(false); }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if btn_off(ui, &pal, V::Primary, None, crate::i18n::tr(if redo { "done" } else { "onbNext" }, en), !self.pages.onb_artists.is_empty()).clicked() { next = Some(true); }
-                                    if icon_btn(ui, &pal, "back", 32.0, false, crate::i18n::tr("back", en)).clicked() { self.pages.onb_step = 2; }
+                                    if icon_btn(ui, &pal, "back", 32.0, false, crate::i18n::tr("back", en)).clicked() { self.pages.onb_step = 1; }
                                 });
                             });
                             if let Some(keep) = next { if !keep { self.pages.onb_artists.clear(); } self.onb_finish(); }
@@ -1870,17 +2147,15 @@ impl SiloApp {
         });
     }
     fn onb_finish(&mut self) {
-        let ts = self.pages.onb_tastes.clone();
         // эквалайзер только тот, что человек выставил сам под свои наушники (по умолчанию плоский)
         let eq = self.pages.onb_eq;
         if eq.iter().any(|g| g.abs() > 0.01) { self.prefs.eq = eq.to_vec(); self.prefs.eq_on = true; }
-        self.prefs.tastes = ts;
         self.prefs.artists = self.pages.onb_artists.clone();
         self.prefs.onboarded = true;
         self.pages.onb_redo = false;
         self.pages.onb_step = 0;
         self.pages.onb_tip = 0;
-        self.pages.onb_keys = None;
+        self.pages.onb_browser = None;
         self.pages.missing = None;
     }
 }
@@ -1944,15 +2219,20 @@ pub fn card<R>(ui: &mut Ui, pal: &crate::theme::Pal, w: f32, f: impl FnOnce(&mut
 }
 fn h3(ui: &mut Ui, pal: &crate::theme::Pal, t: &str) { ui.add_space(14.0); ui.label(RichText::new(t).font(bold(16.0)).color(pal.fg)); ui.add_space(6.0); }
 fn set_row(ui: &mut Ui, pal: &crate::theme::Pal, label: &str, hint: &str, f: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - 300.0).max(200.0);
-        ui.vertical(|ui| {
-            ui.set_width(w);
-            ui.label(RichText::new(label).strong());
-            if !hint.is_empty() { ui.add(egui::Label::new(RichText::new(hint).color(pal.mut_).size(12.0)).wrap()); }
+    let text = |ui: &mut Ui| {
+        ui.add(egui::Label::new(RichText::new(label).strong()).wrap());
+        if !hint.is_empty() { ui.add(egui::Label::new(RichText::new(hint).color(pal.mut_).size(12.0)).wrap()); }
+    };
+    if ui.available_width() < 560.0 {
+        text(ui);
+        ui.horizontal_wrapped(f);
+    } else {
+        ui.horizontal(|ui| {
+            let w = ui.available_width() - 300.0;
+            ui.vertical(|ui| { ui.set_width(w); text(ui); });
+            ui.with_layout(Layout::right_to_left(Align::Center), f);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), f);
-    });
+    }
     ui.add_space(8.0);
 }
 fn sw(ui: &mut Ui, pal: &crate::theme::Pal, v: &mut bool, label: &str, hint: &str) {

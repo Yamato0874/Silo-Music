@@ -28,6 +28,10 @@ pub struct Embed {
     pub key: String,
 }
 
+// Keep the controller active for audio, but clip its video outside the parent.
+// Creating WebView2 invisible can leave playback stuck before its first frame.
+const HIDDEN_VIDEO_RECT: [f32; 4] = [-4.0, -4.0, 2.0, 2.0];
+
 const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:"Segoe UI",sans-serif}
 #p,#p iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
@@ -73,7 +77,7 @@ post({t:"boot"});
 </script></body></html>"#;
 
 impl Embed {
-    pub fn new<W: raw_window_handle::HasWindowHandle>(parent: &W, data_dir: std::path::PathBuf, rect: [f32; 4]) -> Result<Embed, String> {
+    pub fn new<W: raw_window_handle::HasWindowHandle>(parent: &W, data_dir: std::path::PathBuf) -> Result<Embed, String> {
         let st = Arc::new(Mutex::new(EmbedState::default()));
         let st2 = st.clone();
         let booted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -88,7 +92,8 @@ impl Embed {
             // как в React-версии: без GPU-процесса и фоновых служб Edge — в разы меньше памяти
             .with_additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,OptimizationHints,MediaRouter,Translate --disable-gpu --disable-background-networking --disable-component-update --autoplay-policy=no-user-gesture-required")
             .with_background_color((0, 0, 0, 255))
-            .with_bounds(rect_of(rect))
+            .with_bounds(rect_of(HIDDEN_VIDEO_RECT))
+            .with_focused(false)
             .with_ipc_handler(move |req: Request<String>| {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(req.body()) else { return };
                 let mut s = st2.lock().unwrap();
@@ -136,7 +141,7 @@ impl Embed {
         self.js(&format!("(function w(){{if(window.setLyrics)setLyrics({},{});else setTimeout(w,50);}})()", serde_json::to_string(&arr).unwrap(), on));
     }
     pub fn set_rect(&self, r: [f32; 4]) { let _ = self.view.set_bounds(rect_of(r)); }
-    pub fn set_visible(&self, v: bool) { let _ = self.view.set_visible(v); }
+    pub fn hide_video(&self) { self.set_rect(HIDDEN_VIDEO_RECT); }
 }
 
 fn rect_of(r: [f32; 4]) -> Rect {

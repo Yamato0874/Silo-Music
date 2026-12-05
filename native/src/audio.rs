@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -37,6 +37,7 @@ pub enum Event {
     Advanced(u64),
     /// не удалось открыть или декодировать (token, текст)
     Error(u64, String),
+    YtdlpStarted(u64, Duration),
 }
 
 fn f32_load(a: &AtomicU32) -> f32 { f32::from_bits(a.load(Relaxed)) }
@@ -49,7 +50,7 @@ pub struct Deck {
     pub token: u64,
     buf: Mutex<VecDeque<f32>>,
     eof: AtomicBool,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     seek_req: Mutex<Option<f64>>,
     consumed: AtomicU64,
     base: AtomicU64,
@@ -58,6 +59,8 @@ pub struct Deck {
     dur: AtomicU64,
     speed: AtomicU32,
     started: AtomicBool,
+    created_at: Instant,
+    trace_startup: AtomicBool,
     ended_sent: AtomicBool,
 }
 
@@ -67,7 +70,7 @@ impl Deck {
             token,
             buf: Mutex::new(VecDeque::new()),
             eof: AtomicBool::new(false),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             seek_req: Mutex::new(None),
             consumed: AtomicU64::new(0),
             base: AtomicU64::new(0f64.to_bits()),
@@ -75,13 +78,15 @@ impl Deck {
             dur: AtomicU64::new(dur_hint.to_bits()),
             speed: AtomicU32::new(speed.to_bits()),
             started: AtomicBool::new(false),
+            created_at: Instant::now(),
+            trace_startup: AtomicBool::new(false),
             ended_sent: AtomicBool::new(false),
         })
     }
     fn pos(&self, rate: u32) -> f64 {
         f64_load(&self.base) + self.consumed.load(Relaxed) as f64 * f32_load(&self.speed) as f64 / rate.max(1) as f64
     }
-    fn drained(&self) -> bool { self.eof.load(Relaxed) && self.buf.lock().map(|b| b.is_empty()).unwrap_or(false) }
+    fn drained(&self) -> bool { self.eof.load(Relaxed) && self.buf.try_lock().is_ok_and(|b| b.is_empty()) }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -93,7 +98,11 @@ pub struct Fx {
     pub upscale: u8,
 }
 
-struct Fade { len: u64, done: u64 }
+struct Fade {
+    tracks: (u64, u64),
+    len: u64,
+    done: u64,
+}
 
 struct Shared {
     decks: Mutex<[Option<Arc<Deck>>; 2]>,
@@ -107,9 +116,11 @@ struct Shared {
     fx: Mutex<Fx>,
     fx_ver: AtomicU64,
     analyser: Mutex<VecDeque<f32>>,
+    capture_analyser: AtomicBool,
     events: Sender<Event>,
     repaint: Mutex<Option<Box<dyn Fn() + Send>>>,
     device_lost: AtomicBool,
+    audio_cache: std::sync::OnceLock<crate::cache::Cache>,
     /// качественный пересэмплер (апскейл)
     hq: AtomicBool,
     /// сбросить хвост достройки верха (смена трека, перемотка)
@@ -129,10 +140,12 @@ impl Shared {
             fade: Mutex::new(None),
             fx: Mutex::new(Fx::default()),
             fx_ver: AtomicU64::new(1),
-            analyser: Mutex::new(VecDeque::with_capacity(2048)),
+            analyser: Mutex::new(VecDeque::with_capacity(1024)),
+            capture_analyser: AtomicBool::new(false),
             events: tx,
             repaint: Mutex::new(None),
             device_lost: AtomicBool::new(false),
+            audio_cache: std::sync::OnceLock::new(),
             hq: AtomicBool::new(false),
             bwe_reset: AtomicBool::new(false),
         }
@@ -149,6 +162,8 @@ pub struct Engine {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PState {
     pub playing: bool,
+    pub started: bool,
+    pub buffering: bool,
     pub pos: f64,
     pub dur: f64,
     pub token: u64,
@@ -170,6 +185,7 @@ impl Engine {
         (Engine { sh, rt }, rx)
     }
     pub fn set_repaint(&self, f: Box<dyn Fn() + Send>) { *self.sh.repaint.lock().unwrap() = Some(f); }
+    pub fn set_audio_cache(&self, cache: crate::cache::Cache) { let _ = self.sh.audio_cache.set(cache); }
 
     fn rate(&self) -> u32 { self.sh.out_rate.load(Relaxed) }
 
@@ -179,7 +195,7 @@ impl Engine {
         *self.sh.fade.lock().unwrap() = None;
         let a = self.sh.active.load(Relaxed);
         // уже загружен заранее (gapless/кроссфейд) — просто переключаемся
-        if let Some(n) = d[1 - a].clone().filter(|n| n.token == token) {
+        if let Some(n) = d[1 - a].clone().filter(|n| n.token == token && !n.cancel.load(Relaxed)) {
             if let Some(o) = d[a].take() { o.cancel.store(true, Relaxed); }
             self.sh.active.store(1 - a, Relaxed);
             if start_at > 0.0 { *n.seek_req.lock().unwrap() = Some(start_at); }
@@ -197,22 +213,29 @@ impl Engine {
         spawn_decoder(self.sh.clone(), deck, src, self.rt.clone());
     }
     /// Заранее открыть следующий трек (для gapless и кроссфейда).
-    pub fn preload(&self, token: u64, src: Src, dur_hint: f64, speed: f32) {
+    pub fn preload(&self, token: u64, src: Src, dur_hint: f64, speed: f32) -> bool {
         let mut d = self.sh.decks.lock().unwrap();
         let a = self.sh.active.load(Relaxed);
-        if d[1 - a].as_ref().is_some_and(|n| n.token == token) { return; }
-        if self.sh.fade.lock().unwrap().is_some() { return; }
+        if d[1 - a].as_ref().is_some_and(|n| n.token == token && !n.cancel.load(Relaxed)) { return true; }
+        if self.sh.fade.lock().unwrap().is_some() { return false; }
         if let Some(o) = d[1 - a].take() { o.cancel.store(true, Relaxed); }
         let deck = Deck::new(token, dur_hint, speed);
         d[1 - a] = Some(deck.clone());
         drop(d);
         spawn_decoder(self.sh.clone(), deck, src, self.rt.clone());
+        true
     }
-    pub fn cancel_preload(&self) {
+
+    pub fn cancel_preload(&self) -> bool {
         let mut d = self.sh.decks.lock().unwrap();
-        let a = self.sh.active.load(Relaxed);
-        if self.sh.fade.lock().unwrap().is_some() { return; }
-        if let Some(o) = d[1 - a].take() { o.cancel.store(true, Relaxed); }
+        let next = &mut d[1 - self.sh.active.load(Relaxed)];
+        let mut fade = self.sh.fade.lock().unwrap();
+        if fade.is_some() && next.as_ref().is_some_and(|deck| !deck.cancel.load(Relaxed)) {
+            return false;
+        }
+        *fade = None;
+        if let Some(o) = next.take() { o.cancel.store(true, Relaxed); }
+        true
     }
     pub fn stop(&self) {
         let mut d = self.sh.decks.lock().unwrap();
@@ -263,11 +286,28 @@ impl Engine {
             Some(x) => {
                 let dur = f64_load(&x.dur);
                 let pos = x.pos(r);
-                PState { playing: self.sh.playing.load(Relaxed), pos: if dur > 0.0 { pos.min(dur) } else { pos }, dur, token: x.token }
+                let playing = self.sh.playing.load(Relaxed);
+                PState {
+                    playing, started: x.started.load(Relaxed),
+                    buffering: playing && !x.started.load(Relaxed) && x.consumed.load(Relaxed) == 0,
+                    pos: if dur > 0.0 { pos.min(dur) } else { pos },
+                    dur,
+                    token: x.token,
+                }
             }
             None => PState::default(),
         }
     }
+    pub fn set_analyser_enabled(&self, enabled: bool) {
+        if self.sh.capture_analyser.load(Relaxed) == enabled {
+            return;
+        }
+        self.sh.capture_analyser.store(enabled, Relaxed);
+        if !enabled {
+            self.sh.analyser.lock().unwrap().clear();
+        }
+    }
+
     /// Последние ~1024 моно-сэмпла после эффектов (для визуализатора).
     pub fn analyser(&self, out: &mut Vec<f32>) {
         out.clear();
@@ -347,6 +387,24 @@ impl Mixer {
         for (i, x) in b.drain(..n).enumerate() { dst[i] = x; }
         n
     }
+    fn promote(&self, index: usize, current: &Arc<Deck>, next: &Arc<Deck>) -> bool {
+        let Ok(mut decks) = self.sh.decks.try_lock() else { return false };
+        if self.sh.active.load(Relaxed) != index
+            || !decks[index].as_ref().is_some_and(|deck| Arc::ptr_eq(deck, current))
+            || !decks[1 - index].as_ref().is_some_and(|deck| Arc::ptr_eq(deck, next))
+            || next.cancel.load(Relaxed)
+        {
+            return false;
+        }
+
+        current.cancel.store(true, Relaxed);
+        self.sh.active.store(1 - index, Relaxed);
+        decks[index] = None;
+        // A decoder error for the promoted deck must follow its Advanced event.
+        let _ = self.sh.events.send(Event::Advanced(next.token));
+        true
+    }
+
     fn render(&mut self, frames: usize) {
         let n = frames * 2;
         self.out.clear();
@@ -361,21 +419,35 @@ impl Mixer {
         let a = self.sh.active.load(Relaxed);
         let (cur, nxt) = (decks[a].clone(), decks[1 - a].clone());
         drop(decks);
-        let mut switched: Option<u64> = None;
+        let mut switched = false;
         if let Some(c) = &cur {
             let got = Self::pull(c, &mut self.out[..n]);
             c.consumed.fetch_add((got / 2) as u64, Relaxed);
-            if got > 0 { c.started.store(true, Relaxed); }
+            if got > 0 && !c.started.load(Relaxed) {
+                c.started.store(true, Relaxed); self.ping();
+                if c.trace_startup.load(Relaxed) {
+                    let _ = self.sh.events.send(Event::YtdlpStarted(c.token, c.created_at.elapsed()));
+                }
+            }
             // кроссфейд
             let cf = f32_load(&self.sh.crossfade) as f64;
             let dur = f64_load(&c.dur);
-            if let Some(nx) = &nxt {
-                let mut fade = self.sh.fade.lock().unwrap();
-                if fade.is_none() && cf > 0.0 && dur > 0.0 && playing {
+            let mut fading = false;
+            let fade = nxt.as_ref().and_then(|_| self.sh.fade.try_lock().ok());
+            if let (Some(nx), Some(mut fade)) = (&nxt, fade) {
+                let tracks = (c.token, nx.token);
+                let obsolete = c.cancel.load(Relaxed) || nx.cancel.load(Relaxed);
+                if obsolete || fade.as_ref().is_some_and(|fade| fade.tracks != tracks) {
+                    *fade = None;
+                }
+                if !obsolete && fade.is_none() && cf > 0.0 && dur > 0.0 && playing {
                     let left = dur - c.pos(rate);
-                    if left <= cf && left > 0.3 { *fade = Some(Fade { len: (left * rate as f64) as u64, done: 0 }); }
+                    if left <= cf && left > 0.3 && nx.buf.try_lock().is_ok_and(|samples| !samples.is_empty()) {
+                        *fade = Some(Fade { tracks, len: (left * rate as f64) as u64, done: 0 });
+                    }
                 }
                 if let Some(f) = fade.as_mut() {
+                    fading = true;
                     let got2 = Self::pull(nx, &mut self.tmp[..n]);
                     nx.consumed.fetch_add((got2 / 2) as u64, Relaxed);
                     for i in 0..n / 2 {
@@ -384,25 +456,27 @@ impl Mixer {
                         for k in 0..2 { let j = i * 2 + k; self.out[j] = self.out[j] * go + if j < got2 { self.tmp[j] * gi } else { 0.0 }; }
                     }
                     f.done += (n / 2) as u64;
-                    if f.done >= f.len || c.drained() {
+                    if (f.done >= f.len || c.drained()) && self.promote(a, c, nx) {
                         *fade = None;
-                        c.cancel.store(true, Relaxed);
-                        self.sh.active.store(1 - a, Relaxed);
-                        if let Ok(mut d) = self.sh.decks.try_lock() { d[a] = None; }
-                        switched = Some(nx.token);
+                        switched = true;
                     }
                 }
+            } else if nxt.is_some() {
+                // A concurrent deck change owns the transition lock.
+                fading = true;
             }
-            if switched.is_none() && got < n && c.drained() {
+            if !switched && !fading && got < n && c.drained() {
                 // gapless: следующий уже загружен — продолжаем без паузы
                 let gap = self.sh.gapless.load(Relaxed) || cf > 0.0;
                 match &nxt {
-                    Some(nx) if gap && (nx.buf.lock().map(|b| !b.is_empty()).unwrap_or(false) || nx.eof.load(Relaxed)) => {
-                        let got2 = Self::pull(nx, &mut self.out[got..n]);
-                        nx.consumed.fetch_add((got2 / 2) as u64, Relaxed);
-                        self.sh.active.store(1 - a, Relaxed);
-                        if let Ok(mut d) = self.sh.decks.try_lock() { d[a] = None; }
-                        switched = Some(nx.token);
+                    Some(nx) if gap && !nx.cancel.load(Relaxed)
+                        && (nx.buf.try_lock().is_ok_and(|b| !b.is_empty()) || nx.eof.load(Relaxed)) =>
+                    {
+                        if self.promote(a, c, nx) {
+                            let got2 = Self::pull(nx, &mut self.out[got..n]);
+                            nx.consumed.fetch_add((got2 / 2) as u64, Relaxed);
+                            switched = true;
+                        }
                     }
                     _ => {
                         if !c.ended_sent.swap(true, Relaxed) { let _ = self.sh.events.send(Event::Ended(c.token)); self.ping(); }
@@ -410,7 +484,7 @@ impl Mixer {
                 }
             }
         }
-        if let Some(t) = switched { let _ = self.sh.events.send(Event::Advanced(t)); self.ping(); }
+        if switched { self.ping(); }
         // эффекты
         let ver = self.sh.fx_ver.load(Relaxed);
         if ver != self.fx_ver {
@@ -474,10 +548,15 @@ impl Mixer {
         }
         self.tap();
     }
-    fn tap(&mut self) {
+    fn tap(&self) {
+        if !self.sh.capture_analyser.load(Relaxed) {
+            return;
+        }
         if let Ok(mut a) = self.sh.analyser.try_lock() {
-            for fr in self.out.chunks(2) { a.push_back((fr[0] + fr[1]) * 0.5); }
-            while a.len() > 1024 { a.pop_front(); }
+            let recent = &self.out[self.out.len().saturating_sub(2048)..];
+            let to_remove = (a.len() + recent.len() / 2).saturating_sub(1024);
+            drop(a.drain(..to_remove));
+            a.extend(recent.chunks_exact(2).map(|fr| (fr[0] + fr[1]) * 0.5));
         }
     }
     fn ping(&self) { if let Ok(r) = self.sh.repaint.try_lock() { if let Some(f) = r.as_ref() { f(); } } }
@@ -517,7 +596,8 @@ impl Biquad {
         match kind {
             0 | 2 => {
                 // полки с S = 1
-                let alpha = sw / 2.0 * ((a + 1.0 / a) * (1.0 / 1.0 - 1.0) + 2.0).sqrt();
+                // Наклон полки S = 1.
+                let alpha = sw / 2.0 * 2.0_f64.sqrt();
                 let sa = 2.0 * a.sqrt() * alpha;
                 if kind == 0 {
                     b0 = a * ((a + 1.0) - (a - 1.0) * cw + sa); b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cw); b2 = a * ((a + 1.0) - (a - 1.0) * cw - sa);
@@ -575,52 +655,91 @@ impl Biquad {
 
 // ---------- источник по HTTP: качаем последовательно в память, чтение ждёт докачки ----------
 
-struct HttpBuf { data: Vec<u8>, done: bool, err: Option<String>, len: Option<u64> }
+struct HttpBuf { data: Vec<u8>, done: bool, err: Option<String>, len: Option<u64>, first_byte: Option<Duration> }
 struct HttpSource { st: Arc<(Mutex<HttpBuf>, Condvar)>, pos: u64, cancel: Arc<AtomicBool> }
 
 impl HttpSource {
-    /// Звук YouTube: yt-dlp пишет файл m4a (AAC) в stdout, мы читаем его как обычный поток.
-    fn open_ytdlp(vid: &str, exe: &str, cancel: Arc<AtomicBool>) -> Result<HttpSource, String> {
+    /// yt-dlp пишет аудио в stdout, без загрузки видеодорожки.
+    fn open_ytdlp(vid: &str, exe: &str, deck: &Deck, cache: Option<crate::cache::Cache>) -> Result<HttpSource, String> {
+        let cancel = deck.cancel.clone();
+        let started = deck.created_at;
+        let key = crate::cache::key(&format!("youtube:{}", vid.split_once("#alt").map_or(vid, |(id, _)| id)));
         let mut child = crate::ytdlp::audio_pipe(exe, vid)?;
+        let spawn_at = started.elapsed();
         let mut out = child.stdout.take().ok_or("yt-dlp: нет вывода")?;
-        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None }), Condvar::new()));
+        let stderr = child.stderr.take().map(crate::ytdlp::read_pipe);
+        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None, first_byte: None }), Condvar::new()));
         let (st2, c2) = (st.clone(), cancel.clone());
         // трек сменили или закрыли: останавливаем yt-dlp вместе с Node, даже если он ждёт сеть и ничего не пишет
         let finished = Arc::new(AtomicBool::new(false));
-        { let (pid, c3, f3) = (child.id(), cancel.clone(), finished.clone());
-          std::thread::spawn(move || { while !f3.load(Relaxed) { if c3.load(Relaxed) { crate::ytdlp::kill_tree(pid); break; } std::thread::sleep(Duration::from_millis(100)); } }); }
+        let abort = Arc::new(AtomicBool::new(false));
+        let (pid, stop, timed_out, done) = (child.id(), cancel.clone(), abort.clone(), finished.clone());
+        std::thread::spawn(move || {
+            while !done.load(Relaxed) {
+                if stop.load(Relaxed) || timed_out.load(Relaxed) {
+                    crate::ytdlp::kill_tree(pid);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
                 if c2.load(Relaxed) { break; }
                 match out.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => { let mut b = st2.0.lock().unwrap(); b.data.extend_from_slice(&chunk[..n]); st2.1.notify_all(); }
+                    Ok(n) => {
+                        let mut b = st2.0.lock().unwrap();
+                        if b.first_byte.is_none() { b.first_byte = Some(started.elapsed()); }
+                        b.data.extend_from_slice(&chunk[..n]);
+                        st2.1.notify_all();
+                    }
                     Err(e) => { st2.0.lock().unwrap().err = Some(e.to_string()); break; }
                 }
             }
             let ok = child.wait().map(|s| s.success()).unwrap_or(false);
             finished.store(true, Relaxed);
+            let error = if ok { None } else {
+                let bytes = stderr.and_then(|reader| reader.join().ok()).unwrap_or_default();
+                Some(if bytes.is_empty() { "yt-dlp завершился с ошибкой".into() } else { crate::ytdlp::last_line(&bytes) })
+            };
             let mut b = st2.0.lock().unwrap();
-            if !ok && b.data.is_empty() { b.err = Some(crate::ytdlp::last_error()); }
+            if b.err.is_none() { b.err = error; }
             b.done = true;
             b.len = Some(b.data.len() as u64);
+            let completed = if ok && b.err.is_none() && !c2.load(Relaxed) && (10_000..=32 * 1024 * 1024).contains(&b.data.len()) {
+                cache.and_then(|cache| {
+                    let signature = b.data[..8].try_into().ok()?;
+                    let extension = crate::ytdlp::audio_extension(signature)?;
+                    Some((cache, extension, b.data.clone()))
+                })
+            } else { None };
             st2.1.notify_all();
+            drop(b);
+            if let Some((cache, extension, bytes)) = completed { cache.save_completed_audio(&key, extension, &bytes); }
         });
-        // m4a нужно дочитать целиком перед разбором? нет: у звука YouTube заголовок moov в начале
         let (m, cv) = &*st;
         let mut b = m.lock().unwrap();
-        while b.data.len() < 64 * 1024 && !b.done {
-            let (nb, to) = cv.wait_timeout(b, Duration::from_secs(40)).unwrap();
-            b = nb;
-            if to.timed_out() { return Err("yt-dlp не отвечает".into()); }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        // HttpSource::read waits for more bytes as needed by the decoder.
+        while b.data.is_empty() && !b.done {
+            if cancel.load(Relaxed) { return Err("Загрузка трека отменена".into()); }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                abort.store(true, Relaxed);
+                return Err("yt-dlp не начал передачу звука вовремя".into());
+            }
+            b = cv.wait_timeout(b, remaining.min(Duration::from_millis(100))).unwrap().0;
         }
         if b.data.is_empty() { return Err(b.err.clone().unwrap_or_else(|| "yt-dlp: пустой ответ".into())); }
+        let first = b.first_byte.unwrap_or_default();
         drop(b);
+        crate::app::diag(&format!("yt-dlp запуск #{}: процесс {} мс, первый байт {} мс, буфер {} мс", deck.token, spawn_at.as_millis(), first.as_millis(), started.elapsed().as_millis()));
         Ok(HttpSource { st, pos: 0, cancel })
     }
     fn open(url: &str, rt: &tokio::runtime::Handle, cancel: Arc<AtomicBool>) -> Result<HttpSource, String> {
-        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None }), Condvar::new()));
+        let st = Arc::new((Mutex::new(HttpBuf { data: vec![], done: false, err: None, len: None, first_byte: None }), Condvar::new()));
         let (st2, url2, c2) = (st.clone(), url.to_string(), cancel.clone());
         rt.spawn(async move {
             let res = async {
@@ -655,8 +774,10 @@ impl HttpSource {
 }
 impl Read for HttpSource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
         let (m, cv) = &*self.st;
         let mut b = m.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let have = b.data.len() as u64;
             if self.pos < have {
@@ -665,8 +786,18 @@ impl Read for HttpSource {
                 self.pos += n as u64;
                 return Ok(n);
             }
-            if b.done || self.cancel.load(Relaxed) { return Ok(0); }
-            b = cv.wait_timeout(b, Duration::from_millis(200)).unwrap().0;
+            if self.cancel.load(Relaxed) { return Ok(0); }
+            if b.done {
+                return match &b.err {
+                    Some(e) => Err(std::io::Error::other(e.clone())),
+                    None => Ok(0),
+                };
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "звук не поступает из сети"));
+            }
+            b = cv.wait_timeout(b, remaining.min(Duration::from_millis(200))).unwrap().0;
         }
     }
 }
@@ -698,31 +829,69 @@ fn ext_of(s: &str) -> Option<String> {
 fn spawn_decoder(sh: Arc<Shared>, deck: Arc<Deck>, src: Src, rt: tokio::runtime::Handle) {
     std::thread::Builder::new().name("decoder".into()).spawn(move || {
         if let Err(e) = decode(&sh, &deck, src, &rt) {
-            if !deck.cancel.load(Relaxed) {
-                deck.eof.store(true, Relaxed);
+            let decks = sh.decks.lock().unwrap();
+            let failed = !deck.cancel.swap(true, Relaxed);
+            if failed {
                 let _ = sh.events.send(Event::Error(deck.token, e));
+            }
+            drop(decks);
+            if failed {
                 if let Ok(r) = sh.repaint.lock() { if let Some(f) = r.as_ref() { f(); } }
             }
         }
     }).ok();
 }
 
+#[cfg(test)]
+#[test]
+fn failing_decoder_does_not_finish_the_track() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let deck = Deck::new(7, 180.0, 1.0);
+    spawn_decoder(shared, deck.clone(), Src::File(String::new()), rt.handle().clone());
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Error(7, _))));
+    assert!(!deck.drained(), "a decoder failure must not trigger Ended or gapless playback");
+}
+
+fn codecs() -> &'static symphonia::core::codecs::registry::CodecRegistry {
+    use symphonia::core::{codecs::registry::CodecRegistry, common::Tier};
+    static CODECS: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut codecs = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut codecs);
+        codecs.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        codecs
+    })
+}
+
+#[test]
+fn native_codec_registry_decodes_opus() {
+    use symphonia::core::{audio::Audio, codecs::audio::{AudioCodecParameters, well_known::CODEC_ID_OPUS}, packet::PacketRef, units::{Duration, Timestamp}};
+    let mut params = AudioCodecParameters::new();
+    params.for_codec(CODEC_ID_OPUS).with_extra_data(Box::new(*b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0"));
+    let mut decoder = codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).unwrap();
+    let packet = PacketRef::new(0, Timestamp::from(0u32), Duration::from(960u64), &[0xfc, 0xff, 0xfe]);
+    assert_eq!(decoder.decode_ref(&packet).unwrap().frames(), 960);
+}
+
 fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Result<(), String> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = deck.cancel.clone();
     let (ms, ext): (Box<dyn MediaSource>, Option<String>) = match &src {
         Src::File(p) => (Box::new(std::fs::File::open(p).map_err(|e| format!("файл не открылся: {e}"))?), ext_of(p)),
         Src::Url(u) => (Box::new(HttpSource::open(u, rt, cancel.clone())?), ext_of(u)),
-        Src::Ytdlp(v, exe) => (Box::new(HttpSource::open_ytdlp(v, exe, cancel.clone())?), Some("m4a".into())),
+        Src::Ytdlp(v, exe) => {
+            deck.trace_startup.store(true, Relaxed);
+            (Box::new(HttpSource::open_ytdlp(v, exe, deck, sh.audio_cache.get().cloned())?), None)
+        }
     };
-    struct CancelOnDrop(Arc<AtomicBool>);
-    impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.store(true, Relaxed); } }
-    let _guard = CancelOnDrop(cancel);
     let mss = MediaSourceStream::new(ms, Default::default());
     let mut hint = Hint::new();
     if let Some(e) = &ext { hint.with_extension(e); }
     let mut format = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("формат не поддерживается: {e}"))?;
+    let matroska = format.format_info().short_name == "matroska";
     let track = format.default_track(TrackType::Audio).ok_or("в файле нет звуковой дорожки")?;
     let tid = track.id;
     let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or("нет параметров кодека")?.clone();
@@ -732,8 +901,14 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
     } else if let Some(n) = track.num_frames {
         let d = n as f64 / src_rate as f64;
         if d > 1.0 { f64_store(&deck.dur, d); }
+    } else {
+        let media = format.media_info();
+        if let Some(duration) = media.time_base.zip(media.duration).and_then(|(base, duration)| base.calc_duration(duration)) {
+            let seconds = duration.as_secs_f64();
+            if seconds > 1.0 { f64_store(&deck.dur, seconds); }
+        }
     }
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| format!("кодек не поддерживается: {e}"))?;
+    let mut decoder = codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| format!("кодек не поддерживается: {e}"))?;
     let mut rs = Resampler::default();
     let mut ws = Wsola::default();
     let mut pcm: Vec<f32> = vec![];
@@ -746,7 +921,18 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
         let req = deck.seek_req.lock().unwrap().take();
         if let Some(t) = req {
             let time = Time::try_from_secs_f64(t).unwrap_or(Time::ZERO);
-            match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(tid) }) {
+            let seek_to = || SeekTo::Time { time, track_id: Some(tid) };
+            let mut seek = format.seek(SeekMode::Accurate, seek_to());
+            // WebM без таблицы индексов находит только пакеты перед текущим курсором демультиплексора при повторном чтении.
+            if matroska && seek.as_ref().map_or_else(|_| true, |result| result.actual_ts > result.required_ts) {
+                let mut stream = format.into_inner();
+                stream.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+                format = symphonia::default::get_probe()
+                    .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+                    .map_err(|error| error.to_string())?;
+                seek = format.seek(SeekMode::Accurate, seek_to());
+            }
+            match seek {
                 Ok(s) => {
                     decoder.reset();
                     rs = Resampler::default();
@@ -773,6 +959,7 @@ fn decode(sh: &Shared, deck: &Deck, src: Src, rt: &tokio::runtime::Handle) -> Re
             Ok(Some(p)) => p,
             Ok(None) => { deck.eof.store(true, Relaxed); continue; }
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => { deck.eof.store(true, Relaxed); continue; }
+            Err(symphonia::core::errors::Error::IoError(e)) => return Err(format!("ошибка чтения: {e}")),
             Err(e) => {
                 if deck.started.load(Relaxed) { deck.eof.store(true, Relaxed); continue; }
                 return Err(format!("ошибка чтения: {e}"));
@@ -986,4 +1173,93 @@ mod eq_tests {
         assert!((b.mag_db(1000.0, 48000.0) - 6.0).abs() < 0.05);
         assert!(b.mag_db(100.0, 48000.0).abs() < 0.5);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixer_skips_visualizer_capture_when_it_is_hidden() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let mut mixer = Mixer::new(shared.clone());
+
+    mixer.render(4);
+    assert!(shared.analyser.lock().unwrap().is_empty());
+
+    shared.capture_analyser.store(true, Relaxed);
+    mixer.render(4);
+    assert_eq!(shared.analyser.lock().unwrap().len(), 4);
+
+    shared.capture_analyser.store(false, Relaxed);
+    mixer.render(4);
+    assert_eq!(shared.analyser.lock().unwrap().len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn first_decoded_samples_wake_the_ui_once() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    *shared.repaint.lock().unwrap() = Some(Box::new(move || {
+        counter.fetch_add(1, Relaxed);
+    }));
+    let deck = Deck::new(7, 45.0, 1.0);
+    shared.decks.lock().unwrap()[0] = Some(deck.clone());
+    shared.playing.store(true, Relaxed);
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let engine = Engine { sh: shared.clone(), rt: rt.handle().clone() };
+    let mut mixer = Mixer::new(shared);
+
+    mixer.render(4);
+    assert!(engine.state().buffering);
+    assert_eq!(wakes.load(Relaxed), 0);
+    deck.buf.lock().unwrap().extend([0.25; 16]);
+    mixer.render(4);
+    assert!(!engine.state().buffering);
+    mixer.render(4);
+    assert_eq!(wakes.load(Relaxed), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn stale_mixer_snapshot_cannot_promote_after_a_manual_switch() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let old = Deck::new(1, 45.0, 1.0);
+    let next = Deck::new(2, 45.0, 1.0);
+    let selected = Deck::new(3, 45.0, 1.0);
+    let mixer = Mixer::new(shared.clone());
+
+    *shared.decks.lock().unwrap() = [Some(selected.clone()), None];
+    assert!(!mixer.promote(0, &old, &next));
+    assert_eq!(shared.active.load(Relaxed), 0);
+    assert!(Arc::ptr_eq(shared.decks.lock().unwrap()[0].as_ref().unwrap(), &selected));
+    assert!(rx.try_recv().is_err());
+
+    *shared.decks.lock().unwrap() = [Some(old.clone()), Some(next.clone())];
+    assert!(mixer.promote(0, &old, &next));
+    assert_eq!(shared.active.load(Relaxed), 1);
+    assert!(matches!(rx.try_recv(), Ok(Event::Advanced(2))));
+}
+
+#[cfg(test)]
+#[test]
+fn active_fade_keeps_its_preloaded_deck_until_it_ends_or_fails() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let engine = Engine { sh: shared.clone(), rt: rt.handle().clone() };
+    let next = Deck::new(2, 45.0, 1.0);
+    *shared.decks.lock().unwrap() = [Some(Deck::new(1, 45.0, 1.0)), Some(next.clone())];
+    *shared.fade.lock().unwrap() = Some(Fade { tracks: (1, 2), len: 8, done: 4 });
+
+    assert!(!engine.preload(3, Src::File(String::new()), 45.0, 1.0));
+    assert!(!engine.cancel_preload());
+    assert!(Arc::ptr_eq(shared.decks.lock().unwrap()[1].as_ref().unwrap(), &next));
+
+    next.cancel.store(true, Relaxed);
+    assert!(engine.cancel_preload());
+    assert!(shared.decks.lock().unwrap()[1].is_none());
+    assert!(shared.fade.lock().unwrap().is_none());
 }

@@ -6,6 +6,14 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn download_search_text(text: &str) -> String {
+    text.to_lowercase().chars().map(|c| match c {
+        'ё' => 'е',
+        '-' | '‐' | '‑' | '‒' | '–' | '—' | '−' => ' ',
+        _ => c,
+    }).collect()
+}
+
 pub struct Db {
     pub conn: Connection,
 }
@@ -259,12 +267,17 @@ impl Db {
     }
 
     pub fn search_downloads(&self, q: &str) -> Result<Vec<Track>> {
-        let q = q.to_lowercase();
+        let query = download_search_text(q);
+        let words: Vec<_> = query.split_whitespace().collect();
         Ok(self
             .list_downloads()?
             .into_iter()
             .map(|(t, _)| t)
-            .filter(|t| format!("{} {} {}", t.name, t.artist, t.album).to_lowercase().contains(&q))
+            .filter(|t| {
+                if words.is_empty() { return q.trim().is_empty(); }
+                let text = download_search_text(&format!("{} {} {}", t.name, t.artist, t.album));
+                words.iter().all(|word| text.contains(word))
+            })
             .collect())
     }
 
@@ -369,6 +382,12 @@ impl Db {
         }
         Ok(v)
     }
+
+    pub fn download_paths(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT track_id,path FROM downloads")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +445,20 @@ mod tests {
         db.save_download(&t, "/x.mp3").unwrap();
         assert_eq!(db.search_downloads("N").unwrap().len(), 1);
         assert!(db.search_downloads("zzz").unwrap().is_empty());
+    }
+    #[test]
+    fn downloaded_search_matches_artist_and_track_across_punctuation() {
+        let db = Db::memory().unwrap();
+        let mut t = track("local:1", &[]);
+        t.name = "Звёзды".into();
+        t.artist = "Кино".into();
+        db.save_download(&t, "/stars.mp3").unwrap();
+
+        for query in ["КИНО — звезды", "звезды\u{a0}–\u{a0}кино", "звезды-кино"] {
+            assert_eq!(db.search_downloads(query).unwrap().len(), 1, "{query}");
+        }
+        assert!(db.search_downloads("кино другая песня").unwrap().is_empty());
+        assert_eq!(db.search_downloads("").unwrap().len(), 1);
     }
     #[test]
     fn history_and_save() {

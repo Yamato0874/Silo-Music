@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !define APP "Silo Player Native"
-!define VER "1.3.2"
+!define VER "1.3.3"
 !define EXE "silo-native.exe"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SiloPlayerNative"
 !ifndef SRC
@@ -47,17 +47,26 @@ Section "Silo Player Native"
   nsExec::Exec 'taskkill /IM ${EXE} /F'
   ; подождать, пока закрытая программа отпустит файл (иначе exe не заменится)
   Sleep 2000
-  SetOverwrite try
+  SetOverwrite on
   SetOutPath "$INSTDIR"
+  ClearErrors
   File "${SRC}\${EXE}"
+  IfErrors 0 +3
+    SetErrorLevel 1
+    Abort
   ; лицензия и список сторонних компонентов лежат рядом с программой
   File "..\..\LICENSE"
   File "..\THIRD_PARTY_NATIVE.md"
-  File "..\RELEASE_NOTES_1.3.2.md"
+  File "..\RELEASE_NOTES_1.3.3.md"
   ; встроенный yt-dlp (режим «Библиотека yt-dlp»): программа находит его рядом с собой
-  !if /FileExists "bin\yt-dlp\yt-dlp.exe"
+  !if /FileExists "${SRC}\yt-dlp\yt-dlp.exe"
     SetOutPath "$INSTDIR\yt-dlp"
-    File /r "bin\yt-dlp\*.*"
+    File /r "${SRC}\yt-dlp\*.*"
+    SetOutPath "$INSTDIR"
+  !endif
+  !if /FileExists "${SRC}\youtube-zapret\bin\winws2.exe"
+    SetOutPath "$INSTDIR\youtube-zapret"
+    File /r "${SRC}\youtube-zapret\*.*"
     SetOutPath "$INSTDIR"
   !endif
   ; генератор PO-токенов для yt-dlp (bgutil-ytdlp-pot-provider, GPL-3.0, работает при установленном Node.js)
@@ -88,10 +97,12 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\yt-dlp.exe"
   RMDir /r "$INSTDIR\yt-dlp"
+  RMDir /r "$INSTDIR\youtube-zapret"
   RMDir /r "$INSTDIR\pot"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_NATIVE.md"
   Delete "$INSTDIR\RELEASE_NOTES_1.3.2.md"
+  Delete "$INSTDIR\RELEASE_NOTES_1.3.3.md"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Silo Player (native).lnk"
   Delete "$DESKTOP\Silo Player (native).lnk"

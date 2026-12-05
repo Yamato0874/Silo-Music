@@ -1,5 +1,5 @@
 //! Silo Player — нативная версия: интерфейс на egui поверх общего ядра silo-core, без веб-движка для интерфейса.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), not(feature = "dev-console")), windows_subsystem = "windows")]
 
 mod app;
 mod audio;
@@ -9,10 +9,14 @@ mod enhance;
 mod exciter;
 mod demo;
 mod embed;
+mod game_mode;
 mod i18n;
+mod island;
 mod import;
+mod network;
 mod pages;
 mod platform;
+mod search_request;
 mod shell;
 mod taste;
 mod theme;
@@ -60,6 +64,9 @@ fn embed_keys(db: &silo_core::db::Db) {
 }
 
 fn main() {
+    if let Some(result) = network::maybe_run_helper() {
+        std::process::exit(i32::from(result.is_err()));
+    }
     // при panic = "abort" процесс закрывается сразу: причину и место пишем в diag.log, чтобы вылет можно было разобрать
     std::panic::set_hook(Box::new(|info| {
         let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
@@ -73,7 +80,7 @@ fn main() {
     // SILO_DATA_DIR — отдельная папка данных для самопроверок, чтобы тесты не трогали настоящую базу
     let dir = std::env::var_os("SILO_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("app.silo.player.native"));
     let _ = std::fs::create_dir_all(&dir);
-    platform::register_app_id(&dir);
+    if !testing { platform::register_app_id(&dir); }
     // отложенный перенос из основной версии (кнопка в Настройках → Данные)
     let pending = dir.join("pending-import.db");
     if pending.exists() {
@@ -89,12 +96,14 @@ fn main() {
         Err(e) => { let _ = rfd::MessageDialog::new().set_title("Silo").set_description(format!("Не удалось открыть базу: {e}")).show(); return; }
     };
     // первый запуск — с чистого листа: из основной версии переносятся только ключи сервисов
-    if fresh { copy_keys(&db); }
-    embed_keys(&db);
+    if !testing {
+        if fresh { copy_keys(&db); }
+        embed_keys(&db);
+    }
     let backend = Arc::new(backend::App { db: Mutex::new(db), music_dir: dir.join("Music") });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
     let handle = rt.handle().clone();
-    let hidden = std::env::args().any(|a| a == "--tray");
+    let hidden = game_mode::GameView::initial().hides_window();
     let mut vp = eframe::egui::ViewportBuilder::default()
         .with_title("Silo Player")
         .with_inner_size([1180.0, 760.0])
