@@ -144,6 +144,7 @@ pub struct SiloApp {
     wave_busy: bool,
     wave_retry: f64,
     pub wave_starting: bool,
+    queue_generation: u64,
     pub ratings: HashMap<String, i32>,
     pub playlists: Vec<Playlist>,
     pub blocked: Vec<String>,
@@ -246,7 +247,7 @@ impl SiloApp {
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
             tab: Tab::Home, artist: String::new(), queue: vec![], order: vec![], pos: -1,
-            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_retry: 0.0, wave_starting: false,
+            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_retry: 0.0, wave_starting: false, queue_generation: 0,
             ratings: HashMap::new(), playlists: vec![], blocked: vec![],
             show_q: false, show_l: false, mini: false, viz: false, stage: false, karaoke: false,
             toasts: vec![], toast_id: 0, asks: vec![], pages: Pages::default(),
@@ -357,6 +358,9 @@ impl SiloApp {
 
     pub fn play(&mut self, list: Vec<Track>, i: usize, keep_wave: bool) {
         if list.is_empty() { return; }
+        self.queue_generation += 1;
+        self.wave_busy = false;
+        self.wave_retry = 0.0;
         self.pages.search_owns_queue = false;
         self.yt_retry_at = None;
         self.yt_retry.clear();
@@ -504,24 +508,29 @@ impl SiloApp {
         async move { be::echo_mix(&b, 0, af, tags, lang, div, arts, strict).await }
     }
     pub fn start_wave(&mut self, seed: Option<Vec<String>>, artists: Option<Vec<SeedArtist>>) {
-        self.wave_seed = seed.clone();
-        self.wave_artists = artists.clone();
+        if self.wave_starting { return; }
+        let generation = self.queue_generation;
         let tastes = seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
-        let arts = artists.unwrap_or_else(|| if seed.is_some() { vec![] } else { self.prefs.artists.clone() });
+        let arts = artists.clone().unwrap_or_else(|| if seed.is_some() { vec![] } else { self.prefs.artists.clone() });
         self.wave_starting = true;
         let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
         let t0 = std::time::Instant::now();
         self.spawn(f, move |a, r| {
             a.wave_starting = false;
+            if a.queue_generation != generation { return; }
             diag(&format!("волна собрана за {:.1} с: {} треков", t0.elapsed().as_secs_f64(), r.as_ref().map(|o| o.tracks.len()).unwrap_or(0)));
             match r {
-                Ok(o) if !o.tracks.is_empty() => { a.wave = true; a.play(o.tracks, 0, true); }
+                Ok(o) if !o.tracks.is_empty() => {
+                    a.wave_seed = seed;
+                    a.wave_artists = artists;
+                    a.wave = true;
+                    a.play(o.tracks, 0, true);
+                }
                 Ok(_) => a.err(a.t("echoEmpty")),
                 Err(e) => a.err(e),
             }
         });
     }
-    pub fn stop_wave(&mut self) { self.wave = false; }
     pub fn radio(&mut self, t: &Track) {
         let arts = if t.artist.is_empty() { None } else { Some(vec![SeedArtist { name: t.artist.clone(), tags: t.tags.iter().take(3).cloned().collect() }]) };
         self.start_wave(Some(self.prefs.tastes.clone()), arts);
@@ -530,10 +539,12 @@ impl SiloApp {
     fn extend_wave(&mut self, then_pos: Option<isize>) {
         if self.wave_busy { return; }
         self.wave_busy = true;
+        let generation = self.queue_generation;
         let tastes = self.wave_seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
         let arts = self.wave_artists.clone().unwrap_or_else(|| if self.wave_seed.is_some() { vec![] } else { self.prefs.artists.clone() });
         let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
         self.spawn(f, move |a, r| {
+            if a.queue_generation != generation { return; }
             a.wave_busy = false;
             match r {
                 Ok(o) => {

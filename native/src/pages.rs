@@ -402,7 +402,7 @@ impl SiloApp {
     fn echo_hero(&mut self, ui: &mut Ui, kicker: &str) {
         let pal = self.pal;
         let w = ui.available_width();
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 132.0), Sense::hover());
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 112.0), Sense::click());
         // мягкий градиент от акцента
         let (a, b) = (mix(pal.panel, pal.acc, if self.wave { 0.32 } else { 0.18 }), pal.panel);
         // градиент внутри скруглённого прямоугольника: раньше квадратная заливка выступала за скруглённые углы
@@ -410,18 +410,17 @@ impl SiloApp {
         ui.painter().rect_stroke(r, CornerRadius::same(16), Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
         let pc = Pos2::new(r.left() + 66.0, r.center().y);
         let pr = Rect::from_center_size(pc, Vec2::splat(76.0));
-        let resp = ui.interact(pr, ui.id().with("hero"), Sense::click());
-        let h = ui.ctx().animate_bool(resp.id, resp.hovered());
+        let h = ui.ctx().animate_bool(resp.id, resp.hovered() && !self.wave_starting);
         ui.painter().circle_filled(pc, 38.0 + 2.0 * h, pal.acc);
-        if self.wave_starting { paint_spinner(ui, &pal, pr.shrink(22.0)); } else { paint_icon(ui.painter(), pr.shrink(24.0), if self.wave { "pause" } else { "play" }, pal.on_acc, true); }
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !self.wave_starting { if self.wave { self.stop_wave(); } else { self.start_wave(None, None); } }
+        if self.wave_starting { paint_spinner(ui, &pal, pr.shrink(22.0)); } else { paint_icon(ui.painter(), pr.shrink(24.0), "play", pal.on_acc, true); }
         let x = r.left() + 124.0;
-        ui.painter().text(Pos2::new(x, r.top() + 26.0), Align2::LEFT_CENTER, kicker.to_uppercase(), FontId::proportional(12.0), pal.acc);
-        let title = if self.wave_starting { self.t("echoBuilding") } else if self.wave { self.t("echoPlaying") } else { self.t("startEcho") };
-        ui.painter().text(Pos2::new(x, r.top() + 54.0), Align2::LEFT_CENTER, title, bold(22.0), pal.fg);
-        let sub = match (self.wave, self.cur()) { (true, Some(c)) => format!("{} · {}", c.name, c.artist), _ => self.t("echoPitch").to_string() };
-        let g = ui.painter().layout(sub, FontId::proportional(13.0), pal.mut_, r.right() - x - 20.0);
-        ui.painter().galley(Pos2::new(x, r.top() + 72.0), g, pal.mut_);
+        ui.painter().text(Pos2::new(x, r.top() + 38.0), Align2::LEFT_CENTER, kicker.to_uppercase(), FontId::proportional(12.0), pal.acc);
+        let title = self.t(if self.wave_starting { "echoBuilding" } else { "startEcho" });
+        paint_trunc(ui, Pos2::new(x, r.top() + 63.0), title, bold(22.0), pal.fg, (r.right() - x - 16.0).max(0.0), Align2::LEFT_CENTER);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !self.wave_starting, title));
+        if !self.wave_starting && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.start_wave(None, None);
+        }
     }
 
     fn shelf(&mut self, ui: &mut Ui, title: &str, tracks: Option<Tracks>, more: Option<Tab>) {
@@ -853,7 +852,7 @@ impl SiloApp {
         let pal = self.pal;
         let en = self.en();
         self.load_missing();
-        page_head(ui, &pal, self.t("echo"), self.t("echoHelp"), |_| {});
+        page_head(ui, &pal, self.t("echo"), "", |_| {});
         self.echo_hero(ui, crate::i18n::tr("echo", en));
         if let Some(m) = self.pages.missing.clone().filter(|m| !m.is_empty()) {
             ui.add_space(6.0);
@@ -861,7 +860,6 @@ impl SiloApp {
         }
         section_head(ui, &pal, self.t("diversityTitle"), |_| {});
         self.diversity_chips(ui);
-        ui.label(RichText::new(self.t("diversityNote")).color(pal.mut_).size(12.5));
         self.genre_chips(ui, 16);
         let up = self.upcoming();
         if self.wave && !up.is_empty() {
@@ -869,13 +867,11 @@ impl SiloApp {
             let l: Tracks = Arc::new(up.into_iter().take(20).collect());
             self.track_list(ui, "echo-up", &l, false, true, None);
         }
-        if !self.wave && self.cur().is_none() {
-            let mut go = false;
-            empty(ui, &pal, "echo", self.t("echoIdleT"), self.t("echoIdle"), |ui| { if btn(ui, &pal, V::Solid, None, crate::i18n::tr("playLiked", en), false).clicked() { go = true; } });
-            if go {
-                let l = be::liked_tracks(&self.be).unwrap_or_default();
-                if l.is_empty() { self.toast(self.t("noLikedYet"), ToastKind::Info); } else { self.play(SiloApp::shuffle_list(&l), 0, false); }
-            }
+        if !self.wave && self.cur().is_none()
+            && btn(ui, &pal, V::Solid, None, self.t("playLiked"), false).clicked()
+        {
+            let l = be::liked_tracks(&self.be).unwrap_or_default();
+            if l.is_empty() { self.toast(self.t("noLikedYet"), ToastKind::Info); } else { self.play(SiloApp::shuffle_list(&l), 0, false); }
         }
     }
     fn diversity_chips(&mut self, ui: &mut Ui) {
@@ -1294,7 +1290,6 @@ impl SiloApp {
                 if self.artist_picker(ui, &mut arts) { self.prefs.artists = arts; }
                 h3(ui, &pal, self.t("diversityTitle"));
                 self.diversity_chips(ui);
-                ui.label(RichText::new(self.t("diversityNote")).color(pal.mut_).size(12.5));
                 ui.add_space(8.0);
                 let mut reset = false;
                 card(ui, &pal, ui.available_width(), |ui| {
