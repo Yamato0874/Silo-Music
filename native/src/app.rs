@@ -1,7 +1,7 @@
 //! Состояние приложения и логика плеера (то же, что App.tsx): очередь, перемешивание, повтор, «Эхо»,
 //! сессия, настройки, оценки, тосты, диалоги, горячие клавиши, маршрутизация воспроизведения.
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -194,7 +194,6 @@ pub struct SiloApp {
     /// «Средний» апскейл (нейросеть Apollo): установка, очередь, статус
     pub enh: crate::enhance::Enhancer,
     prefetch_at: f64,
-    youtube_prefetch_cancel: Option<Arc<AtomicBool>>,
     trim_at: f64,
     preload_gen: u64,
     preloaded_enh: bool,
@@ -242,7 +241,7 @@ impl SiloApp {
             network: crate::network::Network::default(),
             network_probe_started: false,
             download_paths, download_progress: None, yt_signin: HashSet::new(),
-            cache, enh, prefetch_at: 0.0, youtube_prefetch_cancel: None, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_failed: None, yt_alt: HashMap::new(),
+            cache, enh, prefetch_at: 0.0, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_failed: None, yt_alt: HashMap::new(),
             imgs: Images::new(rt.clone()),
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
@@ -716,34 +715,12 @@ impl SiloApp {
         }
     }
 
-    /// Скачать трек в кэш заранее (YouTube через yt-dlp или прямой адрес), если его там ещё нет.
+    /// Скачать трек с прямым адресом в кэш заранее.
     fn ensure_cached(&mut self, t: &Track, now: f64) {
         let key = crate::cache::key(&t.id);
         if matches!(t.source.as_str(), "local" | "soundcloud" | "deezer") || self.downloaded_file(t).is_some() || self.cache.orig(&key).is_some() { return; }
         let (cache, ctx) = (self.cache.clone(), self.ctx.clone());
-        if t.source == "youtube" {
-            if self.download_progress.is_some() { return; }
-            let Some(exe) = self.ytdlp_exe() else { return };
-            static PREFETCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-            let Ok(slot) = PREFETCH.try_acquire() else { return };
-            if !cache.begin(&key, now) { return; }
-            let cancel = Arc::new(AtomicBool::new(false));
-            self.youtube_prefetch_cancel = Some(cancel.clone());
-            let vid = t.id.trim_start_matches("youtube:").to_string();
-            self.rt.spawn_blocking(move || {
-                let _slot = slot;
-                let started = std::time::Instant::now();
-                let tmp = cache.tmp_for(&key, "m4a");
-                let result = crate::ytdlp::audio_file_with_cancel(&exe, &vid, &tmp, Some(&cancel))
-                    .and_then(|ext| {
-                        let dst = cache.path_for(&key, ext);
-                        std::fs::rename(&tmp, &dst).map(|()| dst).map_err(|e| e.to_string())
-                    });
-                if result.is_err() && cancel.load(Relaxed) { cache.cancel(&key); }
-                else { cache.finish(&key, result.ok(), now + started.elapsed().as_secs_f64()); }
-                ctx.request_repaint();
-            });
-        } else if t.audio.starts_with("http") {
+        if t.audio.starts_with("http") {
             if !cache.begin(&key, now) { return; }
             let url = t.audio.clone();
             self.rt.spawn(async move {
@@ -765,8 +742,8 @@ impl SiloApp {
         let ahead: Vec<Track> = (1..=3).filter_map(|k| self.order.get(p + k).and_then(|i| self.queue.get(*i)).cloned()).collect();
         let mut keep: HashSet<String> = ahead.iter().map(|t| crate::cache::key(&t.id)).collect();
         if let Some(c) = self.cur() { keep.insert(crate::cache::key(&c.id)); }
-        for (index, t) in ahead.iter().enumerate() {
-            if t.source != "youtube" || index == 0 { self.ensure_cached(t, now); }
+        for t in &ahead {
+            if t.source != "youtube" { self.ensure_cached(t, now); }
         }
         if self.prefs.upscale == 2 && self.enh.ready() && !crate::widgets::BG.load(std::sync::atomic::Ordering::Relaxed) {
             let jobs: Vec<crate::enhance::EJob> = ahead.iter().filter_map(|t| {
@@ -846,7 +823,7 @@ impl SiloApp {
                         let n = *self.yt_retry.get(&c.id).unwrap_or(&0);
                         diag(&format!("yt-dlp не отдал звук ({}, попытка {}): {m}", c.id, n + 1));
                         if crate::ytdlp::requires_youtube_signin(&m) { self.yt_signin.insert(c.id.clone()); }
-                        if n < 2 {
+                        if n < 2 && !self.yt_signin.contains(&c.id) {
                             self.yt_retry.insert(c.id.clone(), n + 1);
                             self.yt_alt.insert(c.id.clone(), n + 1);
                             self.yt_retry_at = Some((c.id.clone(), now + if n == 0 { 0.3 } else { 1.5 * n as f64 }));
@@ -910,12 +887,13 @@ impl SiloApp {
         // два следующих трека готовим заранее (скачивание, «Средний» апскейл)
         self.prefetch_tick(now);
         // предзагрузка следующего (gapless и кроссфейд)
-        if self.route == Route::Engine && (self.prefs.gapless || self.prefs.crossfade > 0.0) {
+        if self.route == Route::Engine {
             if let Some(n) = self.next_track().cloned() {
-                let ok = n.source != "deezer" || n.kind == "preview";
+                let ok = (self.prefs.gapless || self.prefs.crossfade > 0.0 || n.source == "youtube") && (n.source != "deezer" || n.kind == "preview");
                 if let (true, Some((src, enh))) = (ok, self.src_for(&n)) {
-                    // Для YouTube единственный способ фоновой подготовки — скачивание в кэш.
-                    let waiting = matches!(src, Src::Ytdlp(..));
+                    // Дека продолжает читать тот же поток при переходе к следующему треку.
+                    let waiting = matches!(src, Src::Ytdlp(..)) && (!self.ps.started || !self.ps.playing
+                        || self.ps.pos < 1.0 || self.download_progress.is_some());
                     let same = self.preloaded.as_ref().is_some_and(|p| p.1 == n.id);
                     // улучшенная версия появилась после предзагрузки оригинала: заменяем
                     let upgrade = same && enh && !self.preloaded_enh;
@@ -971,7 +949,6 @@ impl SiloApp {
 
     fn start_current(&mut self) {
         self.yt_failed = None;
-        if let Some(cancel) = self.youtube_prefetch_cancel.take() { cancel.store(true, Relaxed); }
         let Some(tr) = self.cur().cloned() else {
             self.eng.stop(); self.close_embed(); self.route = Route::None; return;
         };

@@ -387,7 +387,9 @@ impl Mixer {
                 let mut fade = self.sh.fade.lock().unwrap();
                 if fade.is_none() && cf > 0.0 && dur > 0.0 && playing {
                     let left = dur - c.pos(rate);
-                    if left <= cf && left > 0.3 { *fade = Some(Fade { len: (left * rate as f64) as u64, done: 0 }); }
+                    if left <= cf && left > 0.3 && nx.buf.try_lock().is_ok_and(|samples| !samples.is_empty()) {
+                        *fade = Some(Fade { len: (left * rate as f64) as u64, done: 0 });
+                    }
                 }
                 if let Some(f) = fade.as_mut() {
                     let got2 = Self::pull(nx, &mut self.tmp[..n]);
@@ -657,7 +659,8 @@ impl HttpSource {
         let (m, cv) = &*st;
         let mut b = m.lock().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while b.data.len() < 16 * 1024 && !b.done {
+        // HttpSource::read waits for more bytes as needed by the decoder.
+        while b.data.is_empty() && !b.done {
             if cancel.load(Relaxed) { return Err("Загрузка трека отменена".into()); }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
