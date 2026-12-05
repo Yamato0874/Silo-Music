@@ -40,6 +40,7 @@ impl Pal {
     }
     pub fn hover(&self) -> Color32 { mix(self.panel, self.fg, 0.07) }
     pub fn press(&self) -> Color32 { mix(self.panel, self.fg, 0.13) }
+    pub fn focus_ring(&self) -> Color32 { mix(self.acc, self.fg, 0.30) }
     pub fn acc_soft(&self) -> Color32 { mix(self.bg, self.acc, 0.16) }
     pub fn raise(&self) -> Color32 { mix(self.panel, self.fg, 0.04) }
     pub fn sunk(&self) -> Color32 { mix(self.panel, self.bg, 0.6) }

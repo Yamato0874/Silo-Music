@@ -32,9 +32,15 @@ impl Video {
         let sh = Arc::new(Shared { target: AtomicU64::new(pos.to_bits()), playing: AtomicBool::new(playing), seek: Mutex::new(None), frame: Mutex::new(None), status: Mutex::new("…".into()), stop: AtomicBool::new(false) });
         let s2 = sh.clone();
         rt.spawn_blocking(move || {
-            let url = match crate::ytdlp::video_url(&exe, &vid) { Ok(u) => u, Err(e) => { *s2.status.lock().unwrap() = e; ctx.request_repaint(); return; } };
+            let url = crate::ytdlp::video_url(&exe, &vid, &s2.stop);
             if s2.stop.load(Relaxed) { return; }
-            if let Err(e) = unsafe { run(&s2, &url, &ctx) } { *s2.status.lock().unwrap() = format!("видео: {e}"); ctx.request_repaint(); }
+            let result = url.and_then(|url| unsafe { run(&s2, &url, &ctx) }.map_err(|e| format!("видео: {e}")));
+            if let Err(e) = result {
+                if !s2.stop.load(Relaxed) {
+                    *s2.status.lock().unwrap() = e;
+                    ctx.request_repaint();
+                }
+            }
         });
         Video { sh, tex: None, aspect: 16.0 / 9.0 }
     }
@@ -53,8 +59,16 @@ impl Video {
     pub fn status(&self) -> String { self.sh.status.lock().unwrap().clone() }
 }
 
+struct MediaFoundation;
+impl Drop for MediaFoundation {
+    fn drop(&mut self) {
+        unsafe { let _ = MFShutdown(); }
+    }
+}
+
 unsafe fn run(sh: &Shared, url: &str, ctx: &egui::Context) -> windows::core::Result<()> {
     MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+    let _mf = MediaFoundation;
     let mut attrs: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs, 2)?;
     let attrs = attrs.unwrap();
@@ -86,6 +100,7 @@ unsafe fn run(sh: &Shared, url: &str, ctx: &egui::Context) -> windows::core::Res
             let (mut flags, mut ts) = (0u32, 0i64);
             let mut sample: Option<IMFSample> = None;
             reader.ReadSample(vs, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            if sh.stop.load(Relaxed) { break; }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { std::thread::sleep(std::time::Duration::from_millis(100)); continue; }
             if let Some(s) = sample { pending = Some((ts, s)); } else { continue; }
         }

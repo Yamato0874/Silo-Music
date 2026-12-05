@@ -120,7 +120,7 @@ fn node_path() -> Option<String> {
 
 /// Штатный набор клиентов yt-dlp используется первым, остальные остаются запасными.
 const CLIENTS: [&str; 3] = ["youtube:player_client=default", "youtube:player_client=web_embedded", "youtube:player_client=mweb"];
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Browser { Firefox, Chrome, Edge, Yandex }
 
 impl Browser {
@@ -163,7 +163,6 @@ fn pot_home() -> Option<PathBuf> {
 /// PO-токены выдаёт локальный сервер bgutil (127.0.0.1:4416), плагин yt-dlp находит его сам.
 fn media(exe: &str, attempt: usize) -> Command {
     let mut c = base(exe);
-    if let Some(proxy) = crate::network::proxy() { c.args(["--proxy", &proxy]); }
     c.args(["--socket-timeout", "8", "--retries", "1", "--extractor-retries", "0", "--extractor-args", CLIENTS[attempt.min(2)]]);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     add_browser_arg(&mut c, browser_session(), &local);
@@ -356,17 +355,18 @@ pub fn kill_tree(pid: u32) {
 }
 
 /// Прямая ссылка на видеодорожку H.264 (без звука, до 720p): её открывает Media Foundation.
-pub fn video_url(exe: &str, vid: &str) -> Result<String, String> {
+pub fn video_url(exe: &str, vid: &str, cancel: &AtomicBool) -> Result<String, String> {
     let url = format!("https://www.youtube.com/watch?v={vid}");
-    let child = media(exe, 0)
-        .args(["-f", "bestvideo[vcodec^=avc1][height<=720][ext=mp4]/best[vcodec^=avc1][height<=720]/18", "--no-playlist", "-g", &url])
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-        .map_err(|e| e.to_string())?;
-    kill_with_us(&child);
-    let o = child.wait_with_output()
-        .map_err(|e| e.to_string())?;
-    if !o.status.success() { return Err(last_line(&o.stderr)); }
-    String::from_utf8_lossy(&o.stdout).lines().next().map(|x| x.trim().to_string()).filter(|x| x.starts_with("http")).ok_or_else(|| "yt-dlp не вернул ссылку на видео".into())
+    let (stdout, stderr, status) = capture_cancellable(
+        media(exe, 0)
+            .args(["-f", "bestvideo[vcodec^=avc1][height<=720][ext=mp4]/best[vcodec^=avc1][height<=720]/18", "--no-playlist", "-g", &url]),
+        cancel,
+        Duration::from_secs(30),
+        "Загрузка клипа отменена",
+        "YouTube не вернул ссылку на клип вовремя",
+    )?;
+    if !status.success() { return Err(last_line(&stderr)); }
+    String::from_utf8_lossy(&stdout).lines().next().map(|x| x.trim().to_string()).filter(|x| x.starts_with("http")).ok_or_else(|| "yt-dlp не вернул ссылку на видео".into())
 }
 
 /// Запустить yt-dlp с аргументами и разобрать JSON-вывод (-J).
@@ -378,22 +378,38 @@ pub fn json(exe: &str, args: &[String]) -> Result<serde_json::Value, String> {
 
 /// Плоский поиск не извлекает медиа. При новом запросе останавливаем старый процесс.
 pub fn search(exe: &str, q: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<silo_core::model::Track>, String> {
-    if cancel.load(Relaxed) { return Err("Поиск отменён".into()); }
-    let mut search = cmd(exe);
-    if let Some(proxy) = crate::network::proxy() { search.args(["--proxy", &proxy]); }
-    let mut child = search
-        .args(["--no-warnings", "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0", "--flat-playlist", "-J"])
-        .args(["--playlist-end", &n.to_string(), &song_search_url(q)])
-        .stdout(Stdio::piped()).stderr(Stdio::piped())
+    let (stdout, stderr, status) = capture_cancellable(
+        cmd(exe)
+            .args(["--no-warnings", "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0", "--flat-playlist", "-J"])
+            .args(["--playlist-end", &n.to_string(), &song_search_url(q)]),
+        cancel,
+        Duration::from_secs(9),
+        "Поиск отменён",
+        "YouTube не ответил на поиск вовремя",
+    )?;
+    if !status.success() { return Err(last_line(&stderr)); }
+    let v = serde_json::from_slice(&stdout).map_err(|e| format!("yt-dlp: непонятный ответ ({e})"))?;
+    Ok(tracks_of(&v))
+}
+
+fn capture_cancellable(
+    command: &mut Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    cancelled: &str,
+    expired: &str,
+) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), String> {
+    if cancel.load(Relaxed) { return Err(cancelled.into()); }
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("yt-dlp не запустился: {e}"))?;
     let stdout = read_pipe(child.stdout.take().unwrap());
     let stderr = read_pipe(child.stderr.take().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(9);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if cancel.load(Relaxed) => break Err("Поиск отменён".to_string()),
-            Ok(None) if Instant::now() >= deadline => break Err("YouTube не ответил на поиск вовремя".to_string()),
+            Ok(None) if cancel.load(Relaxed) => break Err(cancelled.to_owned()),
+            Ok(None) if Instant::now() >= deadline => break Err(expired.to_owned()),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => break Err(e.to_string()),
         }
@@ -406,9 +422,7 @@ pub fn search(exe: &str, q: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<sil
     let status = status?;
     let stderr = stderr.join().unwrap_or_default();
     let stdout = stdout.join().unwrap_or_default();
-    if !status.success() { return Err(last_line(&stderr)); }
-    let v = serde_json::from_slice(&stdout).map_err(|e| format!("yt-dlp: непонятный ответ ({e})"))?;
-    Ok(tracks_of(&v))
+    Ok((stdout, stderr, status))
 }
 
 pub fn read_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
@@ -457,6 +471,15 @@ pub fn song_search_url(q: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_video_does_not_spawn_its_extractor() {
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            video_url("missing-silo-test-executable", "dQw4w9WgXcQ", &cancelled).unwrap_err(),
+            "Загрузка клипа отменена",
+        );
+    }
     #[test]
     fn browser_access_is_explicit_and_uses_the_selected_browser() {
         let local = std::path::Path::new(r"C:\Test User\AppData\Local");

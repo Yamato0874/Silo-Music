@@ -86,7 +86,7 @@ impl Deck {
     fn pos(&self, rate: u32) -> f64 {
         f64_load(&self.base) + self.consumed.load(Relaxed) as f64 * f32_load(&self.speed) as f64 / rate.max(1) as f64
     }
-    fn drained(&self) -> bool { self.eof.load(Relaxed) && self.buf.lock().map(|b| b.is_empty()).unwrap_or(false) }
+    fn drained(&self) -> bool { self.eof.load(Relaxed) && self.buf.try_lock().is_ok_and(|b| b.is_empty()) }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -98,7 +98,11 @@ pub struct Fx {
     pub upscale: u8,
 }
 
-struct Fade { len: u64, done: u64 }
+struct Fade {
+    tracks: (u64, u64),
+    len: u64,
+    done: u64,
+}
 
 struct Shared {
     decks: Mutex<[Option<Arc<Deck>>; 2]>,
@@ -112,6 +116,7 @@ struct Shared {
     fx: Mutex<Fx>,
     fx_ver: AtomicU64,
     analyser: Mutex<VecDeque<f32>>,
+    capture_analyser: AtomicBool,
     events: Sender<Event>,
     repaint: Mutex<Option<Box<dyn Fn() + Send>>>,
     device_lost: AtomicBool,
@@ -135,7 +140,8 @@ impl Shared {
             fade: Mutex::new(None),
             fx: Mutex::new(Fx::default()),
             fx_ver: AtomicU64::new(1),
-            analyser: Mutex::new(VecDeque::with_capacity(2048)),
+            analyser: Mutex::new(VecDeque::with_capacity(1024)),
+            capture_analyser: AtomicBool::new(false),
             events: tx,
             repaint: Mutex::new(None),
             device_lost: AtomicBool::new(false),
@@ -157,6 +163,7 @@ pub struct Engine {
 pub struct PState {
     pub playing: bool,
     pub started: bool,
+    pub buffering: bool,
     pub pos: f64,
     pub dur: f64,
     pub token: u64,
@@ -188,7 +195,7 @@ impl Engine {
         *self.sh.fade.lock().unwrap() = None;
         let a = self.sh.active.load(Relaxed);
         // уже загружен заранее (gapless/кроссфейд) — просто переключаемся
-        if let Some(n) = d[1 - a].clone().filter(|n| n.token == token) {
+        if let Some(n) = d[1 - a].clone().filter(|n| n.token == token && !n.cancel.load(Relaxed)) {
             if let Some(o) = d[a].take() { o.cancel.store(true, Relaxed); }
             self.sh.active.store(1 - a, Relaxed);
             if start_at > 0.0 { *n.seek_req.lock().unwrap() = Some(start_at); }
@@ -206,22 +213,29 @@ impl Engine {
         spawn_decoder(self.sh.clone(), deck, src, self.rt.clone());
     }
     /// Заранее открыть следующий трек (для gapless и кроссфейда).
-    pub fn preload(&self, token: u64, src: Src, dur_hint: f64, speed: f32) {
+    pub fn preload(&self, token: u64, src: Src, dur_hint: f64, speed: f32) -> bool {
         let mut d = self.sh.decks.lock().unwrap();
         let a = self.sh.active.load(Relaxed);
-        if d[1 - a].as_ref().is_some_and(|n| n.token == token) { return; }
-        if self.sh.fade.lock().unwrap().is_some() { return; }
+        if d[1 - a].as_ref().is_some_and(|n| n.token == token && !n.cancel.load(Relaxed)) { return true; }
+        if self.sh.fade.lock().unwrap().is_some() { return false; }
         if let Some(o) = d[1 - a].take() { o.cancel.store(true, Relaxed); }
         let deck = Deck::new(token, dur_hint, speed);
         d[1 - a] = Some(deck.clone());
         drop(d);
         spawn_decoder(self.sh.clone(), deck, src, self.rt.clone());
+        true
     }
-    pub fn cancel_preload(&self) {
+
+    pub fn cancel_preload(&self) -> bool {
         let mut d = self.sh.decks.lock().unwrap();
-        let a = self.sh.active.load(Relaxed);
-        if self.sh.fade.lock().unwrap().is_some() { return; }
-        if let Some(o) = d[1 - a].take() { o.cancel.store(true, Relaxed); }
+        let next = &mut d[1 - self.sh.active.load(Relaxed)];
+        let mut fade = self.sh.fade.lock().unwrap();
+        if fade.is_some() && next.as_ref().is_some_and(|deck| !deck.cancel.load(Relaxed)) {
+            return false;
+        }
+        *fade = None;
+        if let Some(o) = next.take() { o.cancel.store(true, Relaxed); }
+        true
     }
     pub fn stop(&self) {
         let mut d = self.sh.decks.lock().unwrap();
@@ -272,11 +286,28 @@ impl Engine {
             Some(x) => {
                 let dur = f64_load(&x.dur);
                 let pos = x.pos(r);
-                PState { playing: self.sh.playing.load(Relaxed), started: x.started.load(Relaxed), pos: if dur > 0.0 { pos.min(dur) } else { pos }, dur, token: x.token }
+                let playing = self.sh.playing.load(Relaxed);
+                PState {
+                    playing, started: x.started.load(Relaxed),
+                    buffering: playing && !x.started.load(Relaxed) && x.consumed.load(Relaxed) == 0,
+                    pos: if dur > 0.0 { pos.min(dur) } else { pos },
+                    dur,
+                    token: x.token,
+                }
             }
             None => PState::default(),
         }
     }
+    pub fn set_analyser_enabled(&self, enabled: bool) {
+        if self.sh.capture_analyser.load(Relaxed) == enabled {
+            return;
+        }
+        self.sh.capture_analyser.store(enabled, Relaxed);
+        if !enabled {
+            self.sh.analyser.lock().unwrap().clear();
+        }
+    }
+
     /// Последние ~1024 моно-сэмпла после эффектов (для визуализатора).
     pub fn analyser(&self, out: &mut Vec<f32>) {
         out.clear();
@@ -356,6 +387,24 @@ impl Mixer {
         for (i, x) in b.drain(..n).enumerate() { dst[i] = x; }
         n
     }
+    fn promote(&self, index: usize, current: &Arc<Deck>, next: &Arc<Deck>) -> bool {
+        let Ok(mut decks) = self.sh.decks.try_lock() else { return false };
+        if self.sh.active.load(Relaxed) != index
+            || !decks[index].as_ref().is_some_and(|deck| Arc::ptr_eq(deck, current))
+            || !decks[1 - index].as_ref().is_some_and(|deck| Arc::ptr_eq(deck, next))
+            || next.cancel.load(Relaxed)
+        {
+            return false;
+        }
+
+        current.cancel.store(true, Relaxed);
+        self.sh.active.store(1 - index, Relaxed);
+        decks[index] = None;
+        // A decoder error for the promoted deck must follow its Advanced event.
+        let _ = self.sh.events.send(Event::Advanced(next.token));
+        true
+    }
+
     fn render(&mut self, frames: usize) {
         let n = frames * 2;
         self.out.clear();
@@ -370,12 +419,12 @@ impl Mixer {
         let a = self.sh.active.load(Relaxed);
         let (cur, nxt) = (decks[a].clone(), decks[1 - a].clone());
         drop(decks);
-        let mut switched: Option<u64> = None;
+        let mut switched = false;
         if let Some(c) = &cur {
             let got = Self::pull(c, &mut self.out[..n]);
             c.consumed.fetch_add((got / 2) as u64, Relaxed);
             if got > 0 && !c.started.load(Relaxed) {
-                c.started.store(true, Relaxed);
+                c.started.store(true, Relaxed); self.ping();
                 if c.trace_startup.load(Relaxed) {
                     let _ = self.sh.events.send(Event::YtdlpStarted(c.token, c.created_at.elapsed()));
                 }
@@ -383,15 +432,22 @@ impl Mixer {
             // кроссфейд
             let cf = f32_load(&self.sh.crossfade) as f64;
             let dur = f64_load(&c.dur);
-            if let Some(nx) = &nxt {
-                let mut fade = self.sh.fade.lock().unwrap();
-                if fade.is_none() && cf > 0.0 && dur > 0.0 && playing {
+            let mut fading = false;
+            let fade = nxt.as_ref().and_then(|_| self.sh.fade.try_lock().ok());
+            if let (Some(nx), Some(mut fade)) = (&nxt, fade) {
+                let tracks = (c.token, nx.token);
+                let obsolete = c.cancel.load(Relaxed) || nx.cancel.load(Relaxed);
+                if obsolete || fade.as_ref().is_some_and(|fade| fade.tracks != tracks) {
+                    *fade = None;
+                }
+                if !obsolete && fade.is_none() && cf > 0.0 && dur > 0.0 && playing {
                     let left = dur - c.pos(rate);
                     if left <= cf && left > 0.3 && nx.buf.try_lock().is_ok_and(|samples| !samples.is_empty()) {
-                        *fade = Some(Fade { len: (left * rate as f64) as u64, done: 0 });
+                        *fade = Some(Fade { tracks, len: (left * rate as f64) as u64, done: 0 });
                     }
                 }
                 if let Some(f) = fade.as_mut() {
+                    fading = true;
                     let got2 = Self::pull(nx, &mut self.tmp[..n]);
                     nx.consumed.fetch_add((got2 / 2) as u64, Relaxed);
                     for i in 0..n / 2 {
@@ -400,25 +456,27 @@ impl Mixer {
                         for k in 0..2 { let j = i * 2 + k; self.out[j] = self.out[j] * go + if j < got2 { self.tmp[j] * gi } else { 0.0 }; }
                     }
                     f.done += (n / 2) as u64;
-                    if f.done >= f.len || c.drained() {
+                    if (f.done >= f.len || c.drained()) && self.promote(a, c, nx) {
                         *fade = None;
-                        c.cancel.store(true, Relaxed);
-                        self.sh.active.store(1 - a, Relaxed);
-                        if let Ok(mut d) = self.sh.decks.try_lock() { d[a] = None; }
-                        switched = Some(nx.token);
+                        switched = true;
                     }
                 }
+            } else if nxt.is_some() {
+                // A concurrent deck change owns the transition lock.
+                fading = true;
             }
-            if switched.is_none() && got < n && c.drained() {
+            if !switched && !fading && got < n && c.drained() {
                 // gapless: следующий уже загружен — продолжаем без паузы
                 let gap = self.sh.gapless.load(Relaxed) || cf > 0.0;
                 match &nxt {
-                    Some(nx) if gap && (nx.buf.lock().map(|b| !b.is_empty()).unwrap_or(false) || nx.eof.load(Relaxed)) => {
-                        let got2 = Self::pull(nx, &mut self.out[got..n]);
-                        nx.consumed.fetch_add((got2 / 2) as u64, Relaxed);
-                        self.sh.active.store(1 - a, Relaxed);
-                        if let Ok(mut d) = self.sh.decks.try_lock() { d[a] = None; }
-                        switched = Some(nx.token);
+                    Some(nx) if gap && !nx.cancel.load(Relaxed)
+                        && (nx.buf.try_lock().is_ok_and(|b| !b.is_empty()) || nx.eof.load(Relaxed)) =>
+                    {
+                        if self.promote(a, c, nx) {
+                            let got2 = Self::pull(nx, &mut self.out[got..n]);
+                            nx.consumed.fetch_add((got2 / 2) as u64, Relaxed);
+                            switched = true;
+                        }
                     }
                     _ => {
                         if !c.ended_sent.swap(true, Relaxed) { let _ = self.sh.events.send(Event::Ended(c.token)); self.ping(); }
@@ -426,7 +484,7 @@ impl Mixer {
                 }
             }
         }
-        if let Some(t) = switched { let _ = self.sh.events.send(Event::Advanced(t)); self.ping(); }
+        if switched { self.ping(); }
         // эффекты
         let ver = self.sh.fx_ver.load(Relaxed);
         if ver != self.fx_ver {
@@ -490,10 +548,15 @@ impl Mixer {
         }
         self.tap();
     }
-    fn tap(&mut self) {
+    fn tap(&self) {
+        if !self.sh.capture_analyser.load(Relaxed) {
+            return;
+        }
         if let Ok(mut a) = self.sh.analyser.try_lock() {
-            for fr in self.out.chunks(2) { a.push_back((fr[0] + fr[1]) * 0.5); }
-            while a.len() > 1024 { a.pop_front(); }
+            let recent = &self.out[self.out.len().saturating_sub(2048)..];
+            let to_remove = (a.len() + recent.len() / 2).saturating_sub(1024);
+            drop(a.drain(..to_remove));
+            a.extend(recent.chunks_exact(2).map(|fr| (fr[0] + fr[1]) * 0.5));
         }
     }
     fn ping(&self) { if let Ok(r) = self.sh.repaint.try_lock() { if let Some(f) = r.as_ref() { f(); } } }
@@ -766,8 +829,13 @@ fn ext_of(s: &str) -> Option<String> {
 fn spawn_decoder(sh: Arc<Shared>, deck: Arc<Deck>, src: Src, rt: tokio::runtime::Handle) {
     std::thread::Builder::new().name("decoder".into()).spawn(move || {
         if let Err(e) = decode(&sh, &deck, src, &rt) {
-            if !deck.cancel.swap(true, Relaxed) {
+            let decks = sh.decks.lock().unwrap();
+            let failed = !deck.cancel.swap(true, Relaxed);
+            if failed {
                 let _ = sh.events.send(Event::Error(deck.token, e));
+            }
+            drop(decks);
+            if failed {
                 if let Ok(r) = sh.repaint.lock() { if let Some(f) = r.as_ref() { f(); } }
             }
         }
@@ -1105,4 +1173,93 @@ mod eq_tests {
         assert!((b.mag_db(1000.0, 48000.0) - 6.0).abs() < 0.05);
         assert!(b.mag_db(100.0, 48000.0).abs() < 0.5);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixer_skips_visualizer_capture_when_it_is_hidden() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let mut mixer = Mixer::new(shared.clone());
+
+    mixer.render(4);
+    assert!(shared.analyser.lock().unwrap().is_empty());
+
+    shared.capture_analyser.store(true, Relaxed);
+    mixer.render(4);
+    assert_eq!(shared.analyser.lock().unwrap().len(), 4);
+
+    shared.capture_analyser.store(false, Relaxed);
+    mixer.render(4);
+    assert_eq!(shared.analyser.lock().unwrap().len(), 4);
+}
+
+#[cfg(test)]
+#[test]
+fn first_decoded_samples_wake_the_ui_once() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    *shared.repaint.lock().unwrap() = Some(Box::new(move || {
+        counter.fetch_add(1, Relaxed);
+    }));
+    let deck = Deck::new(7, 45.0, 1.0);
+    shared.decks.lock().unwrap()[0] = Some(deck.clone());
+    shared.playing.store(true, Relaxed);
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let engine = Engine { sh: shared.clone(), rt: rt.handle().clone() };
+    let mut mixer = Mixer::new(shared);
+
+    mixer.render(4);
+    assert!(engine.state().buffering);
+    assert_eq!(wakes.load(Relaxed), 0);
+    deck.buf.lock().unwrap().extend([0.25; 16]);
+    mixer.render(4);
+    assert!(!engine.state().buffering);
+    mixer.render(4);
+    assert_eq!(wakes.load(Relaxed), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn stale_mixer_snapshot_cannot_promote_after_a_manual_switch() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let old = Deck::new(1, 45.0, 1.0);
+    let next = Deck::new(2, 45.0, 1.0);
+    let selected = Deck::new(3, 45.0, 1.0);
+    let mixer = Mixer::new(shared.clone());
+
+    *shared.decks.lock().unwrap() = [Some(selected.clone()), None];
+    assert!(!mixer.promote(0, &old, &next));
+    assert_eq!(shared.active.load(Relaxed), 0);
+    assert!(Arc::ptr_eq(shared.decks.lock().unwrap()[0].as_ref().unwrap(), &selected));
+    assert!(rx.try_recv().is_err());
+
+    *shared.decks.lock().unwrap() = [Some(old.clone()), Some(next.clone())];
+    assert!(mixer.promote(0, &old, &next));
+    assert_eq!(shared.active.load(Relaxed), 1);
+    assert!(matches!(rx.try_recv(), Ok(Event::Advanced(2))));
+}
+
+#[cfg(test)]
+#[test]
+fn active_fade_keeps_its_preloaded_deck_until_it_ends_or_fails() {
+    let (tx, _) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared::new(tx));
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let engine = Engine { sh: shared.clone(), rt: rt.handle().clone() };
+    let next = Deck::new(2, 45.0, 1.0);
+    *shared.decks.lock().unwrap() = [Some(Deck::new(1, 45.0, 1.0)), Some(next.clone())];
+    *shared.fade.lock().unwrap() = Some(Fade { tracks: (1, 2), len: 8, done: 4 });
+
+    assert!(!engine.preload(3, Src::File(String::new()), 45.0, 1.0));
+    assert!(!engine.cancel_preload());
+    assert!(Arc::ptr_eq(shared.decks.lock().unwrap()[1].as_ref().unwrap(), &next));
+
+    next.cancel.store(true, Relaxed);
+    assert!(engine.cancel_preload());
+    assert!(shared.decks.lock().unwrap()[1].is_none());
+    assert!(shared.fade.lock().unwrap().is_none());
 }

@@ -7,7 +7,9 @@ use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use silo_core::model::Track;
 
-pub enum Cmd { Toggle, Next, Prev, Show, Quit, Play, Pause, SeekTo(f64) }
+use crate::game_mode::{GamePrefs, Hotkeys, Shortcut};
+
+pub enum Cmd { Toggle, Next, Prev, Show, Quit, Play, Pause, SeekTo(f64), Shortcut(Shortcut), CycleView }
 
 struct Hwnd(isize);
 impl HasWindowHandle for Hwnd {
@@ -21,7 +23,7 @@ pub struct Platform {
     hwnd: isize,
     pub rx: Receiver<Cmd>,
     _tray: Option<tray_icon::TrayIcon>,
-    _hk: Option<global_hotkey::GlobalHotKeyManager>,
+    pub hotkeys: Hotkeys,
     smtc: Mutex<Option<souvlaki::MediaControls>>,
     last_state: Mutex<(bool, i64)>,
 }
@@ -34,11 +36,11 @@ fn app_icon() -> Option<(Vec<u8>, u32, u32)> {
 pub fn window_icon() -> Option<egui::IconData> { app_icon().map(|(rgba, width, height)| egui::IconData { rgba, width, height }) }
 
 impl Platform {
-    pub fn new(cc: &eframe::CreationContext<'_>, ctx: &egui::Context) -> Platform {
+    pub fn new(cc: &eframe::CreationContext<'_>, ctx: &egui::Context, prefs: &GamePrefs) -> Platform {
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) { Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(), _ => 0 };
         let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
         let tray = make_tray(&tx, ctx);
-        let hk = make_hotkeys(&tx, ctx);
+        let hotkeys = Hotkeys::new(tx.clone(), ctx.clone(), prefs);
         // системная плашка Windows и медиаклавиши
         // окно без системной рамки: просим Windows 11 скруглить углы сглаженно (иначе углы «в ступеньку»)
         if hwnd != 0 {
@@ -60,10 +62,21 @@ impl Platform {
         // второй запуск программы просит показать окно
         let (t3, c3) = (tx.clone(), ctx.clone());
         std::thread::spawn(move || single_instance_listener(move || { let _ = t3.send(Cmd::Show); c3.request_repaint(); }));
-        Platform { hwnd, rx, _tray: tray, _hk: hk, smtc: Mutex::new(smtc), last_state: Mutex::new((false, -1)) }
+        Platform { hwnd, rx, _tray: tray, hotkeys, smtc: Mutex::new(smtc), last_state: Mutex::new((false, -1)) }
     }
+    pub fn has_tray(&self) -> bool { self._tray.is_some() }
+
+    pub fn set_root_visible(&self, visible: bool) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+        if self.hwnd == 0 { return false; }
+        unsafe {
+            ShowWindow(self.hwnd as _, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        true
+    }
+
     pub fn make_embed(&self, dir: std::path::PathBuf) -> Result<crate::embed::Embed, String> {
-        crate::embed::Embed::new(&Hwnd(self.hwnd), dir, [0.0, 0.0, 2.0, 2.0])
+        crate::embed::Embed::new(&Hwnd(self.hwnd), dir)
     }
     pub fn set_metadata(&self, t: &Track) {
         if let Some(c) = self.smtc.lock().unwrap().as_mut() {
@@ -90,14 +103,15 @@ fn make_tray(tx: &Sender<Cmd>, ctx: &egui::Context) -> Option<tray_icon::TrayIco
     let toggle = MenuItem::with_id("toggle", t("toggleT"), true, None);
     let next = MenuItem::with_id("next", t("nextT"), true, None);
     let prev = MenuItem::with_id("prev", t("prevT"), true, None);
+    let game = MenuItem::with_id("game", t("gameCycleView"), true, None);
     let show = MenuItem::with_id("show", t("show"), true, None);
     let quit = MenuItem::with_id("quit", t("quit"), true, None);
-    let menu = Menu::with_items(&[&toggle, &next, &prev, &PredefinedMenuItem::separator(), &show, &quit]).ok()?;
+    let menu = Menu::with_items(&[&toggle, &next, &prev, &game, &PredefinedMenuItem::separator(), &show, &quit]).ok()?;
     let (rgba, w, h) = app_icon()?;
     let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
     let (t2, c2) = (tx.clone(), ctx.clone());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let cmd = match e.id.0.as_str() { "toggle" => Cmd::Toggle, "next" => Cmd::Next, "prev" => Cmd::Prev, "show" => Cmd::Show, "quit" => Cmd::Quit, _ => return };
+        let cmd = match e.id.0.as_str() { "toggle" => Cmd::Toggle, "next" => Cmd::Next, "prev" => Cmd::Prev, "game" => Cmd::CycleView, "show" => Cmd::Show, "quit" => Cmd::Quit, _ => return };
         let _ = t2.send(cmd);
         c2.request_repaint();
     }));
@@ -109,25 +123,6 @@ fn make_tray(tx: &Sender<Cmd>, ctx: &egui::Context) -> Option<tray_icon::TrayIco
         }
     }));
     tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(false).with_tooltip("Silo Player (native)").with_icon(icon).build().ok()
-}
-
-fn make_hotkeys(tx: &Sender<Cmd>, ctx: &egui::Context) -> Option<global_hotkey::GlobalHotKeyManager> {
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-    let m = global_hotkey::GlobalHotKeyManager::new().ok()?;
-    let keys = [(Code::Space, 0u8), (Code::ArrowRight, 1), (Code::ArrowLeft, 2)];
-    let mut ids = vec![];
-    for (k, n) in keys {
-        let hk = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), k);
-        if m.register(hk).is_ok() { ids.push((hk.id(), n)); }
-    }
-    let (t2, c2) = (tx.clone(), ctx.clone());
-    global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
-        if e.state != global_hotkey::HotKeyState::Pressed { return; }
-        let Some((_, n)) = ids.iter().find(|x| x.0 == e.id) else { return };
-        let _ = t2.send(match n { 0 => Cmd::Toggle, 1 => Cmd::Next, _ => Cmd::Prev });
-        c2.request_repaint();
-    }));
-    Some(m)
 }
 
 pub fn notify(title: &str, body: &str) {

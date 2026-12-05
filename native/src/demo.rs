@@ -36,6 +36,8 @@ pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 fn take_frames() -> u64 { FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed) }
 thread_local! { static BENCH_MAX: std::cell::RefCell<f64> = const { std::cell::RefCell::new(0.0) }; }
 thread_local! { static HOVER_TIMINGS: std::cell::RefCell<Option<Vec<f64>>> = const { std::cell::RefCell::new(None) }; }
+thread_local! { static SEARCH_TEST_KEY: std::cell::Cell<Option<egui::Key>> = const { std::cell::Cell::new(None) }; }
+thread_local! { static SEARCH_TEST_FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 fn take_max() -> f64 { BENCH_MAX.with(|m| std::mem::take(&mut *m.borrow_mut())) }
 
 /// Замер волны: SILO_BENCH=wave (SILO_FAKE_YTDLP — путь к yt-dlp): запуск «Эхо», затем 6 пропусков раз в 6 с; в stderr — худший кадр и время до звука.
@@ -152,6 +154,12 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
 }
 
 pub fn hover_test_input(input: &mut egui::RawInput) {
+    if SEARCH_TEST_FOCUS.with(|focused| focused.get()) { input.focused = true; }
+    if let Some(key) = SEARCH_TEST_KEY.with(|key| key.take()) {
+        for pressed in [true, false] {
+            input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+    }
     HOVER_TIMINGS.with(|timings| {
         if let Some(samples) = timings.borrow().as_ref() {
             let points = [(80.0, 142.0), (80.0, 186.0), (450.0, 252.0), (1058.0, 251.0), (1000.0, 305.0)];
@@ -269,18 +277,25 @@ fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
             crate::backend::db(&app.be).save_download(&local, &local.audio).unwrap();
             app.tab = Tab::Search;
             app.demo_query("search fixture");
+            app.pages.focus_search = true;
+            SEARCH_TEST_FOCUS.with(|focused| focused.set(true));
             app.bench_step = 1;
             app.selftest_at = t;
         }
         1 if app.demo_search_sections() == (1, 0, true) => {
             eprintln!("[search-sections] local result visible while online is pending");
-            app.apply(crate::app::Act::Play(app.pages.res.clone().unwrap(), 0));
+            SEARCH_TEST_KEY.with(|key| key.set(Some(egui::Key::ArrowDown)));
             app.bench_step = 2;
         }
-        2 if app.demo_search_sections() == (1, 1, false) => {
+        2 if app.demo_search_selected() == Some("local:fixture") => {
+            SEARCH_TEST_KEY.with(|key| key.set(Some(egui::Key::Enter)));
+            app.bench_step = 3;
+        }
+        3 if app.demo_search_sections() == (1, 1, false) => {
             assert_eq!(app.queue.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(), ["local:fixture", "youtube:GFDuNIFqnjc"]);
             assert_eq!(app.cur().map(|track| track.id.as_str()), Some("local:fixture"));
-            eprintln!("[search-sections] online result joined the same list and playing queue");
+            assert_eq!(app.demo_search_selected(), Some("local:fixture"));
+            eprintln!("[search-sections] Enter started the selected track; online results preserved selection and joined the queue");
             let first = app.demo_results().pop().unwrap();
             let mut second = first.clone();
             second.id = "youtube:dQw4w9WgXcQ".into();
@@ -291,9 +306,9 @@ fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
                 app.cache.finish(&key, Some(path), t);
             }
             app.apply(crate::app::Act::DownloadAll(std::sync::Arc::new(vec![first.clone(), first, second])));
-            app.bench_step = 3;
+            app.bench_step = 4;
         }
-        3 if app.download_progress.is_none() => {
+        4 if app.download_progress.is_none() => {
             let paths = crate::backend::db(&app.be).download_paths().unwrap();
             let first = &paths["local:youtube:GFDuNIFqnjc"];
             let second = &paths["local:youtube:dQw4w9WgXcQ"];
@@ -303,13 +318,13 @@ fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
             assert_eq!(paths.len(), 3);
             eprintln!("[search-sections] batch saved both distinct tracks from cache and deduplicated the repeated entry");
             app.demo_query("Track under test");
-            app.bench_step = 4;
+            app.bench_step = 5;
         }
-        4 if app.demo_search_sections() == (2, 0, false) => {
+        5 if app.demo_search_sections() == (2, 0, false) => {
             eprintln!("[search-sections] saved and online copies of the same ID occupy one row");
             std::process::exit(0);
         }
-        1..=4 if t - app.selftest_at > 12.0 => {
+        1..=5 if t - app.selftest_at > 12.0 => {
             eprintln!("[search-sections] not observed: {:?}", app.demo_search_sections());
             std::process::exit(2);
         }

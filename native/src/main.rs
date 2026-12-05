@@ -9,7 +9,9 @@ mod enhance;
 mod exciter;
 mod demo;
 mod embed;
+mod game_mode;
 mod i18n;
+mod island;
 mod import;
 mod network;
 mod pages;
@@ -62,6 +64,9 @@ fn embed_keys(db: &silo_core::db::Db) {
 }
 
 fn main() {
+    if let Some(result) = network::maybe_run_helper() {
+        std::process::exit(i32::from(result.is_err()));
+    }
     // при panic = "abort" процесс закрывается сразу: причину и место пишем в diag.log, чтобы вылет можно было разобрать
     std::panic::set_hook(Box::new(|info| {
         let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
@@ -98,7 +103,7 @@ fn main() {
     let backend = Arc::new(backend::App { db: Mutex::new(db), music_dir: dir.join("Music") });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
     let handle = rt.handle().clone();
-    let hidden = std::env::args().any(|a| a == "--tray");
+    let hidden = game_mode::GameView::initial().hides_window();
     let mut vp = eframe::egui::ViewportBuilder::default()
         .with_title("Silo Player")
         .with_inner_size([1180.0, 760.0])

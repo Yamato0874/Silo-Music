@@ -687,6 +687,133 @@ pub fn rate_track(s: &App, track: Track, value: i32) -> R<()> {
 pub fn liked_tracks(s: &App) -> R<Vec<Track>> {
     db(&s).rated_tracks(1).map_err(e)
 }
+
+pub struct EchoArtist {
+    pub seed: echo::SeedArtist,
+    pub cover: String,
+}
+
+pub fn echo_artists(s: &App, favorites: &[echo::SeedArtist]) -> R<Vec<EchoArtist>> {
+    let blocked = blocked_artists(s);
+    let (liked, plays, ratings) = {
+        let d = db(s);
+        (d.rated_tracks(1).map_err(e)?, d.play_events(4000).map_err(e)?, d.ratings().map_err(e)?)
+    };
+    let plays = plays.into_iter().filter(|(track, _, _)| ratings.get(&track.id).copied().unwrap_or(0) >= 0);
+    Ok(pick_echo_artists(favorites, liked, plays, &blocked))
+}
+
+fn pick_echo_artists(
+    favorites: &[echo::SeedArtist],
+    liked: impl IntoIterator<Item = Track>,
+    plays: impl IntoIterator<Item = (Track, f64, i64)>,
+    blocked: &std::collections::HashSet<String>,
+) -> Vec<EchoArtist> {
+    struct Group {
+        artist: echo::SeedArtist,
+        favorite: Option<usize>,
+        likes: usize,
+        recent: usize,
+        last: i64,
+        first: i64,
+        albums: std::collections::BTreeMap<String, (usize, String)>,
+    }
+
+    let mut groups = std::collections::BTreeMap::new();
+    let mut add = |name: &str, tags: Vec<String>, favorite: Option<usize>, liked: bool, age: Option<i64>, album: Option<(String, String)>| {
+        let name = name.trim();
+        let name = if name.to_ascii_lowercase().ends_with(" - topic") { name[..name.len() - 8].trim_end() } else { name };
+        let key = name.to_lowercase();
+        if key.is_empty() || blocked.contains(&key) { return; }
+        let group = groups.entry(key).or_insert_with(|| Group {
+            artist: echo::SeedArtist { name: name.into(), tags: Vec::new() },
+            favorite: None,
+            likes: 0,
+            recent: 0,
+            last: i64::MAX,
+            first: -1,
+            albums: Default::default(),
+        });
+        if group.artist.tags.is_empty() { group.artist.tags = tags; }
+        if group.favorite.is_none() { group.favorite = favorite; }
+        group.likes += usize::from(liked);
+        if let Some((title, cover)) = album {
+            if !title.trim().is_empty() && !cover.is_empty() {
+                group.albums.entry(title.trim().to_lowercase()).or_insert((0, cover)).0 += 1;
+            }
+        }
+        if let Some(age) = age {
+            let age = age.max(0);
+            group.recent += usize::from(age <= 14 * DAY);
+            group.first = group.first.max(age);
+            group.last = group.last.min(age);
+        }
+    };
+    for (index, artist) in favorites.iter().enumerate() { add(&artist.name, artist.tags.clone(), Some(index), false, None, None); }
+    for track in liked { add(&track.artist, track.tags, None, true, None, Some((track.album, track.image))); }
+    for (track, fraction, age) in plays {
+        if fraction >= 0.5 { add(&track.artist, track.tags, None, false, Some(age), Some((track.album, track.image))); }
+    }
+
+    type Score = fn(&Group) -> Option<(i64, i64)>;
+    let scores: [Score; 4] = [
+        |group| group.favorite.map(|index| (1, -(index as i64))).or_else(|| (group.likes > 0).then_some((0, group.likes as i64))),
+        |group| (group.recent > 0).then_some((group.recent as i64, -group.last)),
+        |group| (group.first >= 0 && group.last >= 30 * DAY).then_some((group.last, group.likes as i64)),
+        |group| (0..=14 * DAY).contains(&group.first).then_some((-group.first, group.recent as i64)),
+    ];
+    let mut picks = Vec::new();
+    for score in scores {
+        let best = groups.iter().filter_map(|(name, group)| score(group).map(|score| (name, score)))
+            .max_by_key(|(_, score)| *score).map(|(name, _)| name.clone());
+        if let Some(group) = best.and_then(|name| groups.remove(&name)) {
+            let cover = group.albums.into_values().max_by_key(|(count, _)| *count).map(|(_, image)| image).unwrap_or_default();
+            picks.push(EchoArtist { seed: group.artist, cover });
+        }
+    }
+    picks
+}
+
+pub async fn echo_album_cover(s: &App, name: &str) -> R<String> {
+    let key = format!("echo-album-cover:{}", name.to_lowercase());
+    if let Some(cover) = db(s).cache_get(&key, 7 * DAY).map_err(e)? { return Ok(cover); }
+
+    static MUSICBRAINZ: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let http = silo_core::http();
+    let query = format!("artist:{} AND primarytype:album AND status:official AND NOT secondarytype:(live OR compilation OR remix OR demo)", serde_json::to_string(name).map_err(e)?);
+    let results: serde_json::Value = {
+        let _slot = MUSICBRAINZ.lock().await;
+        let response = http.get("https://musicbrainz.org/ws/2/release-group/")
+            .header("User-Agent", concat!("SiloPlayer/", env!("CARGO_PKG_VERSION"), " (https://github.com/Yamato0874/Silo-Music)"))
+            .query(&[("query", query.as_str()), ("fmt", "json"), ("limit", "25")])
+            .timeout(std::time::Duration::from_secs(5))
+            .send().await.and_then(reqwest::Response::error_for_status);
+        tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+        response.map_err(e)?.json().await.map_err(e)?
+    };
+    let expected = name.to_lowercase();
+    let mut albums: Vec<_> = results["release-groups"].as_array().into_iter().flatten().filter(|group| {
+        group["artist-credit"].as_array().filter(|credits| credits.len() == 1).is_some_and(|credits| {
+            [&credits[0]["name"], &credits[0]["artist"]["name"]].iter().any(|value| {
+                value.as_str().is_some_and(|value| value.to_lowercase() == expected)
+            })
+        })
+    }).collect();
+    albums.sort_by_key(|album| std::cmp::Reverse(album["release-count"].as_u64().unwrap_or_default()));
+    let mut cover = String::new();
+    for id in albums.into_iter().filter_map(|album| album["id"].as_str()).take(3) {
+        let url = format!("https://coverartarchive.org/release-group/{id}/front-250");
+        let response = http.head(&url).timeout(std::time::Duration::from_secs(4)).send().await.map_err(e)?;
+        if response.status().is_success() {
+            cover = url;
+            break;
+        }
+        if response.status() != reqwest::StatusCode::NOT_FOUND { return Err(response.status().to_string()); }
+    }
+    db(s).cache_put(&key, &cover).map_err(e)?;
+    Ok(cover)
+}
+
 pub fn banned_tracks(s: &App) -> R<Vec<Track>> {
     db(&s).rated_tracks(-2).map_err(e)
 }
@@ -1040,5 +1167,38 @@ pub mod ytw {
     }
     pub async fn music_chart(key: &str, region: &str) -> Result<Vec<Track>> {
         match dlp() { Some(_) => Ok(vec![]), None => youtube::music_chart(key, region).await }
+    }
+}
+
+#[cfg(test)]
+mod echo_artist_tests {
+    use super::*;
+
+    fn track(artist: &str) -> Track {
+        let mut track = Track::stub(artist, vec![]);
+        track.artist = artist.into();
+        track
+    }
+
+    #[test]
+    fn echo_artist_cards_take_the_next_eligible_group() {
+        let repeated = [
+            ("Север", 1.0, 0), ("СЕВЕР - Topic", 1.0, DAY),
+            ("Юг", 1.0, DAY), ("Юг", 1.0, 18 * DAY),
+            ("Запад", 1.0, 49 * DAY), ("Восток", 1.0, 2 * DAY),
+            ("Бан", 1.0, 0), ("Пропуск", 0.1, 0),
+        ];
+        let plays = repeated.into_iter().map(|(name, fraction, age)| (track(name), fraction, age));
+        let blocked = ["бан".to_owned()].into_iter().collect();
+        let artists = pick_echo_artists(&[], [track("Север")], plays, &blocked);
+        let names: Vec<_> = artists.iter().map(|artist| artist.seed.name.as_str()).collect();
+        assert_eq!(names, ["Север", "Юг", "Запад", "Восток"]);
+    }
+
+    #[test]
+    fn echo_artist_cards_do_not_fill_empty_categories_with_duplicates() {
+        let artists = pick_echo_artists(&[], [track("Кино")], [(track("КИНО"), 1.0, 0)], &Default::default());
+        assert_eq!(artists.len(), 1);
+        assert!(pick_echo_artists(&[], [], [], &Default::default()).is_empty());
     }
 }
