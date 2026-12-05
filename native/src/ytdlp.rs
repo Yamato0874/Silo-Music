@@ -120,10 +120,38 @@ fn node_path() -> Option<String> {
 
 /// Штатный набор клиентов yt-dlp используется первым, остальные остаются запасными.
 const CLIENTS: [&str; 3] = ["youtube:player_client=default", "youtube:player_client=web_embedded", "youtube:player_client=mweb"];
-static FIREFOX_SESSION: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Browser { Firefox, Chrome, Edge, Yandex }
 
-pub fn firefox_session() -> bool { FIREFOX_SESSION.load(Relaxed) }
-pub fn set_firefox_session(allowed: bool) { FIREFOX_SESSION.store(allowed, Relaxed); }
+impl Browser {
+    pub const ALL: [Self; 4] = [Self::Firefox, Self::Chrome, Self::Edge, Self::Yandex];
+
+    pub fn label(self, en: bool) -> &'static str {
+        match self {
+            Self::Firefox => "Firefox",
+            Self::Chrome => "Google Chrome",
+            Self::Edge => "Microsoft Edge",
+            Self::Yandex if en => "Yandex Browser",
+            Self::Yandex => "Яндекс Браузер",
+        }
+    }
+}
+
+static BROWSER_SESSION: Mutex<Option<Browser>> = Mutex::new(None);
+
+pub fn browser_session() -> Option<Browser> { *BROWSER_SESSION.lock().unwrap() }
+pub fn set_browser_session(browser: Option<Browser>) { *BROWSER_SESSION.lock().unwrap() = browser; }
+
+fn add_browser_arg(command: &mut Command, browser: Option<Browser>, local: &std::path::Path) {
+    let Some(browser) = browser else { return };
+    let profile = match browser {
+        Browser::Firefox => "firefox".into(),
+        Browser::Chrome => "chrome".into(),
+        Browser::Edge => "edge".into(),
+        Browser::Yandex => format!("chromium:{}", local.join(r"Yandex\YandexBrowser\User Data").display()),
+    };
+    command.args(["--cookies-from-browser", &profile]);
+}
 
 /// Папка генератора PO-токенов (bgutil-ytdlp-pot-provider/server), её кладёт установщик рядом с программой.
 fn pot_home() -> Option<PathBuf> {
@@ -137,7 +165,8 @@ fn media(exe: &str, attempt: usize) -> Command {
     let mut c = base(exe);
     if let Some(proxy) = crate::network::proxy() { c.args(["--proxy", &proxy]); }
     c.args(["--socket-timeout", "8", "--retries", "1", "--extractor-retries", "0", "--extractor-args", CLIENTS[attempt.min(2)]]);
-    if firefox_session() { c.args(["--cookies-from-browser", "firefox"]); }
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    add_browser_arg(&mut c, browser_session(), &local);
     c
 }
 
@@ -429,15 +458,22 @@ pub fn song_search_url(q: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn firefox_access_is_explicit_and_updates_future_commands() {
-        let exe = "silo-test-nonexistent-yt-dlp.exe";
-        let has_cookie_option = |command: Command| command.get_args().any(|arg| arg == "--cookies-from-browser");
-        assert!(!has_cookie_option(media(exe, 0)));
-        set_firefox_session(true);
-        let enabled = has_cookie_option(media(exe, 1));
-        set_firefox_session(false);
-        assert!(enabled);
-        assert!(!has_cookie_option(media(exe, 0)));
+    fn browser_access_is_explicit_and_uses_the_selected_browser() {
+        let local = std::path::Path::new(r"C:\Test User\AppData\Local");
+        let cases = [
+            (Browser::Firefox, "firefox"),
+            (Browser::Chrome, "chrome"),
+            (Browser::Edge, "edge"),
+            (Browser::Yandex, r"chromium:C:\Test User\AppData\Local\Yandex\YandexBrowser\User Data"),
+        ];
+        let mut command = Command::new("yt-dlp");
+        add_browser_arg(&mut command, None, local);
+        assert_eq!(command.get_args().len(), 0);
+        for (browser, expected) in cases {
+            let mut command = Command::new("yt-dlp");
+            add_browser_arg(&mut command, Some(browser), local);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--cookies-from-browser", expected]);
+        }
     }
     #[test]
     fn only_explicit_youtube_bot_check_requires_signin() {

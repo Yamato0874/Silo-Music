@@ -438,17 +438,6 @@ impl SiloApp {
         self.route == Route::None && self.yt_retry_at.is_some()
     }
 
-    pub fn ask_ytdlp_firefox(&mut self) {
-        let token = self.token;
-        self.asks.push(Ask::Confirm {
-            title: self.t("ytDlpFirefox").into(), body: self.t("ytDlpFirefoxConsent").into(),
-            ok: self.t("ytDlpFirefoxAllow").into(), danger: false, check: None,
-            on_ok: Box::new(move |app, _| {
-                crate::ytdlp::set_firefox_session(true);
-                if app.token == token { app.retry_failed_ytdlp(); }
-            }),
-        });
-    }
     pub fn set_playing(&mut self, p: bool) {
         self.mark_session();
         match self.route { Route::Embed => if p && self.embed_pending.is_some() { self.open_pending_embed(true); } else if let Some(e) = self.embed.as_mut() { if p { e.play() } else { e.pause() } }, Route::Engine => self.eng.set_playing(p), Route::None if p && self.cur().is_some() => self.cur_key.clear(), _ => {} }
@@ -831,9 +820,9 @@ impl SiloApp {
                             self.yt_retry.remove(&c.id);
                             self.yt_alt.remove(&c.id);
                             self.yt_failed = Some(t);
-                            if self.yt_signin.remove(&c.id) && !crate::ytdlp::firefox_session() {
+                            if self.yt_signin.remove(&c.id) && crate::ytdlp::browser_session().is_none() {
                                 self.toast_act(self.t("ytDlpSignin"), ToastKind::Error,
-                                    Some((self.t("ytDlpFirefox").into(), Box::new(|app| app.ask_ytdlp_firefox()))));
+                                    Some((self.t("ytDlpBrowser").into(), Box::new(|app| app.open_settings_tab("yt")))));
                             } else {
                                 self.toast(format!("{}: {m}", self.t("ytDlpFail")), ToastKind::Error);
                             }

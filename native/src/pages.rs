@@ -111,7 +111,8 @@ pub struct Pages {
     imp_stop: Arc<AtomicBool>,
     // знакомство
     onb_step: i32,
-    onb_keys: Option<bool>,
+    onb_browser: Option<bool>,
+    browser_choice: Option<crate::ytdlp::Browser>,
     onb_tip: usize,
     onb_tastes: Vec<String>,
     onb_eq: [f32; 10],
@@ -144,7 +145,7 @@ impl SiloApp {
         if self.pages.pl_virt == "dl" { self.pages.pl_reload = true; }
     }
     /// Для снимков экрана: показать шаг знакомства.
-    pub fn demo_onboarding(&mut self, step: u8) { self.stage = false; self.show_q = false; self.show_l = false; self.karaoke = false; self.prefs.onboarded = false; self.pages.onb_keys = Some(false); self.pages.onb_step = step.into(); }
+    pub fn demo_onboarding(&mut self, step: u8) { self.stage = false; self.show_q = false; self.show_l = false; self.karaoke = false; self.prefs.onboarded = false; self.pages.onb_browser = Some(false); self.pages.onb_step = step.into(); }
     pub fn demo_query(&mut self, q: &str) { self.pages.q = q.into(); self.search_go(None, false); }
     pub fn demo_set_tab(&mut self, t: &str) { self.pages.set_tab = t.into(); }
     pub fn open_settings_tab(&mut self, t: &str) { self.pages.set_tab = t.into(); self.tab = Tab::Settings; }
@@ -1524,10 +1525,7 @@ impl SiloApp {
                 }
                 match &self.ytdlp_ok { Some(Ok(s)) => { ui.label(RichText::new(s).color(pal.ok())); } Some(Err(e)) => { ui.label(RichText::new(e).color(pal.danger())); } None => {} }
                 if self.ytdlp_exe().is_some() && btn(ui, &pal, V::Solid, Some("refresh"), crate::i18n::tr("ytDlpUpdate", en), false).clicked() { self.update_ytdlp(); }
-                let connected = crate::ytdlp::firefox_session();
-                if btn(ui, &pal, V::Solid, None, self.t(if connected { "ytDlpFirefoxOff" } else { "ytDlpFirefox" }), connected).clicked() {
-                    if connected { crate::ytdlp::set_firefox_session(false); } else { self.ask_ytdlp_firefox(); }
-                }
+                self.youtube_browser_ui(ui, false);
                 ui.add_space(6.0);
                 sw(ui, &pal, &mut self.prefs.ytdlp_video, crate::i18n::tr("ytDlpVideo", en), "");
                 sw(ui, &pal, &mut self.prefs.show_errors, if en { "Show error messages (for developers)" } else { "Показывать сообщения об ошибках (для разработчика)" }, if en { "Errors are always written to diag.log in the app data folder" } else { "Ошибки всегда пишутся в diag.log в папке данных приложения" });
@@ -1832,12 +1830,47 @@ impl SiloApp {
         changed
     }
 
+    fn youtube_browser_ui(&mut self, ui: &mut Ui, onboarding: bool) {
+        use crate::ytdlp::{self, Browser};
+
+        let pal = self.pal;
+        let en = self.en();
+        let connected = ytdlp::browser_session();
+        ui.label(RichText::new(self.t("ytDlpBrowserConsent")).color(pal.mut_));
+        ui.horizontal_wrapped(|ui| {
+            for browser in Browser::ALL {
+                if btn_sm(ui, &pal, V::Chip, None, browser.label(en), self.pages.browser_choice.or(connected) == Some(browser)).clicked() {
+                    self.pages.browser_choice = Some(browser);
+                }
+            }
+        });
+        if self.pages.browser_choice.or(connected) == Some(Browser::Yandex) {
+            ui.label(RichText::new(self.t("ytDlpYandexExperimental")).color(pal.mut_));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(browser) = self.pages.browser_choice {
+                if btn(ui, &pal, V::Primary, None, self.t("ytDlpBrowserAllow"), false).clicked() {
+                    ytdlp::set_browser_session(Some(browser));
+                    self.pages.browser_choice = None;
+                    if onboarding { self.pages.onb_browser = Some(false); }
+                    else { self.retry_failed_ytdlp(); }
+                }
+            }
+            if let Some(browser) = connected.filter(|_| !onboarding) {
+                ui.label(format!("{} {}", self.t("ytDlpBrowserConnected"), browser.label(en)));
+                if btn(ui, &pal, V::Ghost, None, self.t("ytDlpBrowserOff"), false).clicked() {
+                    ytdlp::set_browser_session(None);
+                    self.pages.browser_choice = None;
+                }
+            }
+        });
+    }
     // ---------- знакомство (первый запуск) ----------
     pub fn onboarding(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let redo = self.pages.onb_redo;
-        // ключи сервисов вводятся только в Настройках, на первом запуске их не спрашиваем
-        if self.pages.onb_keys.is_none() { self.pages.onb_keys = Some(false); if redo { self.pages.onb_step = 2; } }
+        // Выбор браузера обязателен при первом запуске и пропускается при повторной настройке вкусов.
+        if self.pages.onb_browser.is_none() { self.pages.onb_browser = Some(!redo); if redo { self.pages.onb_step = 2; } }
         let en = self.en();
         let area = ui.available_rect_before_wrap();
         let w = 760.0f32.min(area.width() - 40.0);
@@ -1849,20 +1882,14 @@ impl SiloApp {
                     ui.set_width(w - 56.0);
                     ui.vertical(|ui| {
                     ui.set_width(w - 56.0);
-                    if self.pages.onb_keys == Some(true) {
-                        ui.label(RichText::new(if en { "Connect music services" } else { "Подключите музыкальные сервисы" }).font(bold(24.0)));
+                    if self.pages.onb_browser == Some(true) {
+                        ui.label(RichText::new(self.t("ytDlpBrowser")).font(bold(24.0)));
                         ui.horizontal(|ui| {
                             if btn_sm(ui, &pal, V::Chip, None, "Русский", !en).clicked() { self.prefs.lang = "ru".into(); }
                             if btn_sm(ui, &pal, V::Chip, None, "English", en).clicked() { self.prefs.lang = "en".into(); }
                         });
-                        ui.label(RichText::new(if en { "You can search YouTube through yt-dlp without an API key. To play a YouTube or SoundCloud link, paste it into Search. Playback modes are in Settings." } else { "В режиме yt-dlp искать на YouTube можно без ключа API. Чтобы открыть ссылку YouTube или SoundCloud, вставьте её в поиск. Режим воспроизведения можно выбрать в настройках." }).color(pal.mut_));
                         ui.add_space(8.0);
-                        self.keys_ui(ui);
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if btn(ui, &pal, V::Ghost, None, crate::i18n::tr("skip", en), false).clicked() { self.pages.onb_keys = Some(false); }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if btn(ui, &pal, V::Primary, None, crate::i18n::tr("continue", en), false).clicked() { self.pages.onb_keys = Some(false); } });
-                        });
+                        self.youtube_browser_ui(ui, true);
                         return;
                     }
                     // полоска шагов знакомства (текущий шаг подсвечен)
@@ -1981,7 +2008,7 @@ impl SiloApp {
         self.pages.onb_redo = false;
         self.pages.onb_step = 0;
         self.pages.onb_tip = 0;
-        self.pages.onb_keys = None;
+        self.pages.onb_browser = None;
         self.pages.missing = None;
     }
 }
