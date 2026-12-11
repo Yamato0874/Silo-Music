@@ -47,6 +47,19 @@ pub fn btn_off(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, ena
 
 #[allow(clippy::too_many_arguments)]
 pub fn btn_sized(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, active: bool, h: f32, enabled: bool) -> Response {
+    btn_sized_reserved(ui, pal, v, icon, text, active, h, enabled, 0.0)
+}
+
+pub fn btn_nav_count(ui: &mut Ui, pal: &Pal, icon: &str, text: &str, active: bool, count: usize) -> Response {
+    let count = count.to_string();
+    let width = ui.painter().layout_no_wrap(count.clone(), FontId::proportional(12.0), pal.mut_).size().x;
+    let r = btn_sized_reserved(ui, pal, V::Nav, Some(icon), text, active, 34.0, true, width + 18.0);
+    ui.painter().text(Pos2::new(r.rect.right() - 10.0, r.rect.center().y), Align2::RIGHT_CENTER, count, FontId::proportional(12.0), pal.mut_);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn btn_sized_reserved(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, active: bool, h: f32, enabled: bool, reserve: f32) -> Response {
     let size = if h < 30.0 { 13.0 } else if v == V::Primary { 15.0 } else { 14.0 };
     let font = if v == V::Primary || (v == V::Nav && active) { bold(size) } else { FontId::proportional(size) };
     let isz = if h < 30.0 { 15.0 } else { 17.0 };
@@ -92,7 +105,8 @@ pub fn btn_sized(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, a
             x += isz + gap;
         }
         if let Some(g) = galley {
-            p.galley_with_override_text_color(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, fg);
+            let painter = if v == V::Nav { p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new((rect.right() - 8.0 - reserve).max(rect.left()), rect.bottom()))) } else { p.clone() };
+            painter.galley_with_override_text_color(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, fg);
         }
     }
     if hov { r = r.on_hover_cursor(egui::CursorIcon::PointingHand); }

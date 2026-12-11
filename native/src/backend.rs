@@ -439,11 +439,16 @@ async fn echo_youtube_tracks(s: &App, mode: Option<String>, key: &str, text: &st
         Some(exe) => {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut tracks = search_music_online(s, Some(exe), text, cancel).await?;
-            tracks.retain(|t| t.duration == 0 || (60..=720).contains(&t.duration));
+            tracks.retain(|t| t.duration <= 1800);
             Ok(tracks)
         }
         None => yt_genre_tracks(s, key, text, region, fav).await,
     }
+}
+fn echo_music_candidate(t: &Track) -> bool {
+    let title = t.name.to_lowercase();
+    let non_music = ["full album", "полный альбом", "full concert", "полный концерт", "reaction to", "реакция на", "interview with", "интервью с", "podcast", "подкаст", "documentary", "документальный фильм", "tutorial", "урок игры"];
+    !non_music.iter().any(|phrase| title.contains(phrase))
 }
 static FREE_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Трек Deezer → видео YouTube при нажатии play. Порядок: кэш в базе → YouTube Data API (1 поиск) → Piped/Invidious.
@@ -843,16 +848,16 @@ pub fn record_play(s: &App, track: Track, fraction: f64) -> R<()> {
 /// «Эхо»: адаптивная модель вкуса (бета-распределение «понравится» по жанрам), которая строится из журнала
 /// прослушиваний (доля прослушанного, пропуски, 👍/👎, давность). Подборка выбирается выборкой Томпсона: исследование
 /// возникает из неопределённости и склонности самого человека, а не из фиксированного процента.
-/// `diversity` (familiar | balanced | discovery) лишь сдвигает стартовое ожидание по незнакомым жанрам.
+/// `diversity` (familiar | balanced | discovery) меняет склонность к близким новым жанрам.
 pub async fn echo_mix(
     s: &App,
     _offset: u32,
     audio_format: Option<String>,
     seed_tags: Option<Vec<String>>,
-    seed_lang: Option<String>,
+    _seed_lang: Option<String>,
     diversity: Option<String>,
     seed_artists: Option<Vec<echo::SeedArtist>>,
-    lang_strict: Option<bool>,
+    _lang_strict: Option<bool>,
 ) -> R<EchoOut> {
     let fav: Vec<String> = seed_artists.as_ref().map(|v| v.iter().map(|a| a.name.clone()).collect()).unwrap_or_default();
     use std::collections::HashSet;
@@ -870,7 +875,7 @@ pub async fn echo_mix(
     let local = db(&s).search_downloads("").map_err(e)?;
     let mode = echo::Mode::parse(diversity.as_deref().unwrap_or("balanced"));
     let seed = seed_tags.unwrap_or_default();
-    let (model, played, rated, has_history) = {
+    let (model, played, rated, banned_keys) = {
         let d = db(&s);
         let epoch = d.taste_epoch().map_err(e)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|x| x.as_secs() as i64).unwrap_or(0);
@@ -882,23 +887,24 @@ pub async fn echo_mix(
             let q = *memo.entry(t.id.clone()).or_insert_with(|| d.quality_of(&t).ok().flatten());
             events.push(echo::play_event(t.tags, f, age).with_quality(q).with_artist(&t.artist));
         }
+        let mut banned_keys = HashSet::new();
         for (t, v, age) in d.rating_events().map_err(e)? {
             // бан (-2) исключает только сам трек и на модель вкуса не влияет; лайк и дизлайк лишь сдвигают оценки
-            if !fresh(age) || v == -2 { continue; }
+            if v == -2 { banned_keys.insert(echo::track_key(&t)); continue; }
+            if !fresh(age) { continue; }
             let q = *memo.entry(t.id.clone()).or_insert_with(|| d.quality_of(&t).ok().flatten());
             events.push(echo::rating_event(t.tags, v, age).with_quality(q).with_artist(&t.artist));
         }
-        let has = !events.is_empty();
         (
             echo::Model::build(&events, mode, &seed).with_seed_artists(&seed_artists.unwrap_or_default()),
-            d.played_ids(1000).map_err(e)?.into_iter().collect::<HashSet<_>>(),
+            d.played_ids(100).map_err(e)?.into_iter().collect::<HashSet<_>>(),
             d.ratings().map_err(e)?,
-            has,
+            banned_keys,
         )
     };
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     let mut rng = echo::Rng::new(nanos);
-    let mut slots = echo::plan(&model, 24, &mut rng);
+    let slots = echo::plan(&model, 24, &mut rng);
     // не больше 6 запросов к Jamendo за раз
     let mut tags: Vec<String> = vec![];
     for sl in &slots {
@@ -906,15 +912,13 @@ pub async fn echo_mix(
             tags.push(sl.tag.clone());
         }
     }
-    slots.retain(|sl| tags.contains(&sl.tag));
     let mut pool: HashMap<String, Vec<Track>> = HashMap::new();
     let mut last_err = None;
     for tag in &tags {
         let explore = !slots.iter().any(|sl| &sl.tag == tag && !sl.explore);
         let p = SearchParams {
             tags: silo_core::taxonomy::get().query_tags(tag),
-            // язык стартового вкуса — только пока нет истории и только для «своих» жанров
-            lang: if !has_history && !explore { seed_lang.clone() } else { None },
+            lang: None,
             order: Some(if explore { "popularity_month" } else { "popularity_week" }.into()),
             offset: rng.below(if explore { 60 } else { 25 }) as u32,
             limit: 30,
@@ -928,15 +932,14 @@ pub async fn echo_mix(
         // YouTube и SoundCloud: не больше двух жанров за подборку (экономия квоты YouTube)
         let pos = tags.iter().position(|x| x == tag);
         let ext = pos.map_or(false, |i| i < 2);
-        // разнообразие: примерно в половине запросов к жанру добавляется язык или регион (чтобы волна не крутила одно и то же)
-        const FLAVOR: [&str; 14] = ["russian", "english", "spanish", "french", "german", "japanese", "korean", "italian", "portuguese", "turkish", "arabic", "hindi", "polish", "swedish"];
-        let flavor = if explore && rng.f() < 0.6 || rng.f() < 0.35 { FLAVOR[rng.below(FLAVOR.len())] } else { "" };
-        let text = format!("{} {} music", qt.first().cloned().unwrap_or_else(|| tag.clone()), flavor).replace("  ", " ");
+        let text = if pos == Some(1) && !fav.is_empty() && mode != echo::Mode::Discovery {
+            format!("{} songs", fav[rng.below(fav.len())])
+        } else { format!("{} music", qt.first().cloned().unwrap_or_else(|| tag.clone())) };
         // YouTube дорогой (100 ед. за поиск): только один жанр за подборку, результаты кэшируются на 3 суток;
         // при исчерпанной квоте тихо пропускаем (сообщение один раз)
         // источники опрашиваются параллельно: подборка собирается быстрее
-        let region = match seed_lang.as_deref() { Some("en") => "US", Some("de") => "DE", Some("fr") => "FR", Some("es") => "ES", _ => "RU" };
-        let yt_f = async { if pos == Some(0) && has_yt { Some(echo_youtube_tracks(&s, yt_mode.clone(), &yt_key, &text, region, &fav).await) } else { None } };
+        let region = "";
+        let yt_f = async { if has_yt && (pos == Some(0) || (pos == Some(1) && yt_mode.is_some())) { Some(echo_youtube_tracks(&s, yt_mode.clone(), &yt_key, &text, region, &fav).await) } else { None } };
         let sc_f = async { if ext && has_sc { Some(soundcloud::search(&sc_id, &sc_sec, &text, 10).await) } else { None } };
         let jam_f = async { if has_jam { jamendo::search(&id, &p).await } else { Ok(vec![]) } };
         let (ytr, scr, jam) = futures::join!(yt_f, sc_f, jam_f);
@@ -950,13 +953,11 @@ pub async fn echo_mix(
             Some(Err(x)) => out_info.errors.push(format!("SoundCloud: {x}")),
             None => {}
         }
-        // строгий язык: если выбран язык, чужих треков в «Эхо» нет в любом источнике
-        let strict_lang = seed_lang.clone().filter(|l| !l.is_empty() && lang_strict != Some(false));
-        if let Some(l) = &strict_lang { silo_core::langfilter::retain(&mut cand, l); }
         match jam {
             Ok(mut v) => {
-                if let Some(l) = &strict_lang { silo_core::langfilter::retain(&mut v, l); }
                 v.extend(cand);
+                v.retain(|t| echo_music_candidate(t) && !banned_keys.contains(&echo::track_key(t)));
+                drop_banned(&s, &mut v);
                 // мягкая подстройка порядка под привычную для человека «топовость» внутри жанра
                 let qs: HashMap<String, Option<f64>> = {
                     let d = db(&s);
@@ -979,6 +980,8 @@ pub async fn echo_mix(
             Err(x) => {
                 last_err = Some(e(&x));
                 out_info.errors.push(format!("Jamendo: {x}"));
+                cand.retain(|t| echo_music_candidate(t) && !banned_keys.contains(&echo::track_key(t)));
+                drop_banned(&s, &mut cand);
                 if !cand.is_empty() { pool.insert(tag.clone(), cand); }
             }
         }
@@ -990,9 +993,10 @@ pub async fn echo_mix(
             "Для «Эхо» нужен хотя бы один ключ (Jamendo, YouTube или SoundCloud): Настройки → Ключи сервисов".into()
         });
     }
-    // версии одного трека (клип, lyrics, Topic) считаются повтором: ключи недавно игравших (до 1000 последних)
-    let played_keys: HashSet<String> = db(&s).history(1000).unwrap_or_default().iter().map(echo::track_key).collect();
+    // Версии клипа и недавно игравшие треки считаются повторами.
+    let played_keys: HashSet<String> = db(&s).history(100).unwrap_or_default().iter().map(echo::track_key).collect();
     out_info.tracks = echo::compose(&slots, &pool, &played, &played_keys, &rated);
+    crate::app::diag(&format!("Эхо: {} жанров, {} кандидатов после фильтрации, {} треков", tags.len(), pool.values().map(Vec::len).sum::<usize>(), out_info.tracks.len()));
     // шире: не больше двух треков одного исполнителя за подборку
     youtube::cap_artist(&mut out_info.tracks, 2);
     drop_banned(&s, &mut out_info.tracks);

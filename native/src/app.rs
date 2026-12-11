@@ -426,7 +426,7 @@ impl SiloApp {
             return;
         }
         // конец очереди волны: «Далее» не должен молчать, пока подгружается следующая порция
-        if self.prefs.autoplay || self.wave { let at = self.order.len() as isize; self.wave_busy = false; self.extend_wave(Some(at)); }
+        if self.prefs.autoplay || self.wave { let at = self.order.len() as isize; self.wave_retry = 0.0; self.extend_wave(Some(at)); }
     }
     fn select_queue_position(&mut self, pos: isize) {
         self.pending_start = None;
@@ -595,7 +595,7 @@ impl SiloApp {
     }
     /// Подгрузить следующую порцию «Эхо» в конец очереди; then_pos — сразу перейти на первый новый трек.
     fn extend_wave(&mut self, then_pos: Option<isize>) {
-        if self.wave_busy { return; }
+        if self.wave_busy || self.wave_starting || self.wave_retry.is_infinite() { return; }
         self.wave_busy = true;
         let generation = self.queue_generation;
         let tastes = self.wave_seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
@@ -604,11 +604,18 @@ impl SiloApp {
         self.spawn(f, move |a, r| {
             if a.queue_generation != generation { return; }
             a.wave_busy = false;
+            if a.wave_starting { return; }
             match r {
                 Ok(o) => {
-                    let have: std::collections::HashSet<String> = a.queue.iter().map(|x| x.id.clone()).collect();
-                    let more: Vec<Track> = o.tracks.into_iter().filter(|x| !have.contains(&x.id)).collect();
-                    if more.is_empty() { a.wave_retry = a.ctx.input(|i| i.time) + 30.0; return; }
+                    let mut have: std::collections::HashSet<String> = a.queue.iter().map(|x| x.id.clone()).collect();
+                    let mut keys: std::collections::HashSet<String> = a.queue.iter().map(silo_core::echo::track_key).collect();
+                    let more: Vec<Track> = o.tracks.into_iter().filter(|x| {
+                        if have.contains(&x.id) || keys.contains(&silo_core::echo::track_key(x)) { return false; }
+                        have.insert(x.id.clone());
+                        keys.insert(silo_core::echo::track_key(x));
+                        true
+                    }).collect();
+                    if more.is_empty() { a.wave_retry = f64::INFINITY; return; }
                     let base = a.queue.len();
                     let n = more.len();
                     a.queue.extend(more);
@@ -616,7 +623,7 @@ impl SiloApp {
                     if let Some(p) = then_pos { a.pos = p; a.cur_key.clear(); }
                     a.session_dirty = true;
                 }
-                Err(e) => { a.err(e); a.wave_retry = a.ctx.input(|i| i.time) + 30.0; }
+                Err(e) => { a.err(e); a.wave_retry = f64::INFINITY; }
             }
         });
     }
@@ -1004,7 +1011,7 @@ impl SiloApp {
             }
         }
         // «Эхо»: когда впереди меньше 6 треков, заранее подгружаем следующую порцию
-        if self.wave && self.pos >= 0 && (self.order.len() as isize - self.pos - 1) < 6 && !self.wave_busy && now > self.wave_retry { self.extend_wave(None); }
+        if self.wave && !self.wave_starting && self.pos >= 0 && (self.order.len() as isize - self.pos - 1) < 6 && !self.wave_busy && now > self.wave_retry { self.extend_wave(None); }
         // сессия и настройки
         let since_save = now - self.last_session_save;
         if self.session_dirty && (self.quit || since_save >= 0.5) || since_save > 10.0 {

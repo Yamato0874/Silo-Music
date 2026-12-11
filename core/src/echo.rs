@@ -77,6 +77,7 @@ pub fn rating_event(tags: Vec<String>, value: i32, age_secs: i64) -> Event {
 /// поэтому всегда отражает то, что и как человек слушает. Старые события затухают, а скорость затухания зависит от активности.
 #[derive(Debug, Clone)]
 pub struct Model {
+    mode: Mode,
     ev: HashMap<String, (f64, f64)>,     // (успехи, неудачи) с затуханием
     liked_n: HashMap<String, f64>,
     pairs: HashMap<(String, String), f64>,
@@ -141,7 +142,7 @@ impl Model {
         // предпочтение качества: взвешенное среднее с мягким приором 0,5 (5 «виртуальных» прослушиваний), чтобы мало данных не давало крайностей
         const PRIOR_N: f64 = 5.0;
         let q_pref = (0.5 * PRIOR_N + sum_q) / (PRIOR_N + sum_w);
-        Model { ev, liked_n, pairs, seed: seed.iter().flat_map(|x| tax.resolve(std::slice::from_ref(x))).collect(), appetite, half_life_days, m0, q_pref, q_n: sum_w, artists, art_n }
+        Model { mode, ev, liked_n, pairs, seed: seed.iter().flat_map(|x| tax.resolve(std::slice::from_ref(x))).collect(), appetite, half_life_days, m0, q_pref, q_n: sum_w, artists, art_n }
     }
 
     /// (целевая качественность, вес влияния). Вес растёт с количеством данных и ограничен 0,35, чтобы качество лишь подталкивало
@@ -239,7 +240,7 @@ pub fn plan(model: &Model, n: usize, rng: &mut Rng) -> Vec<Slot> {
         let mut cands: Vec<String> = known.iter().filter(|t| model.evidence(t) >= 3.0 || model.seed.contains(*t)).cloned().collect();
         for _ in 0..3 {
             let near_tags: Vec<&str> = top.iter().flat_map(|t| tax.neighbors(t)).collect();
-            let t = if !near_tags.is_empty() && rng.f() < 0.7 { near_tags[rng.below(near_tags.len())] } else { all[rng.below(all.len())] };
+            let t = if !near_tags.is_empty() { near_tags[rng.below(near_tags.len())] } else if known.is_empty() { all[rng.below(all.len())] } else { known[rng.below(known.len())].as_str() };
             if !cands.iter().any(|c| c == t) { cands.push(t.to_string()); }
         }
         let mut best: Option<(f64, String)> = None;
@@ -247,7 +248,9 @@ pub fn plan(model: &Model, n: usize, rng: &mut Rng) -> Vec<Slot> {
             if out.len() >= 3 && out[out.len() - 3..].iter().all(|x| x.tag == *t) { continue; }
             let (a, b) = model.posterior(t);
             let recent = out.iter().rev().take(2).filter(|s| s.tag == *t).count() as f64;
-            let score = rng.beta(a, b) / (1.0 + 0.1 * recent);
+            let unfamiliar = model.evidence(t) < 3.0 && !model.seed.contains(t);
+            let discovery = match model.mode { Mode::Familiar => -0.18, Mode::Balanced => 0.0, Mode::Discovery => 0.18 };
+            let score = (rng.beta(a, b) + if unfamiliar { discovery } else { 0.0 }) / (1.0 + 0.1 * recent);
             if best.as_ref().map_or(true, |x| score > x.0) { best = Some((score, t.clone())); }
         }
         let mut tag = best.map(|x| x.1).unwrap_or_else(|| all[rng.below(all.len())].to_string());
@@ -318,23 +321,23 @@ pub fn compose(
     played_keys: &HashSet<String>,
     rated: &HashMap<String, i32>,
 ) -> Vec<Track> {
-    let mut cursor: HashMap<&str, usize> = HashMap::new();
     let mut out: Vec<Track> = vec![];
     for slot in slots {
-        let Some(list) = pool.get(&slot.tag) else { continue };
-        let cur = cursor.entry(slot.tag.as_str()).or_insert(0);
-        while *cur < list.len() {
-            let t = &list[*cur];
-            *cur += 1;
+        let mut lists: Vec<(&String, &Vec<Track>)> = pool.iter().collect();
+        lists.sort_by(|a, b| (a.0 != &slot.tag).cmp(&(b.0 != &slot.tag)).then(a.0.cmp(b.0)));
+        let mut selected = None;
+        for (_, list) in lists { for t in list {
             let key = track_key(t);
+            let artist = t.artist.trim().trim_end_matches(" - Topic").to_lowercase();
             let bad = played.contains(&t.id)
                 || played_keys.contains(&key)
                 || rated.get(&t.id) == Some(&-2)
                 || out.iter().any(|x| x.id == t.id || track_key(x) == key)
-                || out.iter().filter(|x| x.artist == t.artist).count() >= 2
-                || out.iter().rev().take(4).any(|x| x.artist == t.artist);
-            if !bad { out.push(t.clone()); break; }
-        }
+                || out.iter().filter(|x| x.artist.trim().trim_end_matches(" - Topic").to_lowercase() == artist).count() >= 2
+                || out.iter().rev().take(4).any(|x| x.artist.trim().trim_end_matches(" - Topic").to_lowercase() == artist);
+            if !bad { selected = Some(t.clone()); break; }
+        } if selected.is_some() { break; } }
+        if let Some(t) = selected { out.push(t); } else { break; }
     }
     out
 }

@@ -325,6 +325,14 @@ impl SiloApp {
         self.load_once("likedshelf", self.pages.liked_shelf.is_some() && !self.pages.dirty_ratings, async move { be::liked_tracks(&b) }, |a, r| { a.pages.dirty_ratings = false; a.pages.liked_shelf = Some(Arc::new(r.unwrap_or_default().into_iter().take(18).collect())); });
         self.load_missing();
         self.echo_hero(ui, greeting(en));
+        ui.add_space(8.0);
+        let current = self.cur().cloned();
+        ui.horizontal_wrapped(|ui| {
+            if btn_off(ui, &pal, V::Solid, Some("radio"), if en { "Echo from current track" } else { "Эхо по текущему треку" }, current.is_some() && !self.wave_starting).clicked() {
+                if let Some(track) = &current { self.radio(track); }
+            }
+            if btn(ui, &pal, V::Ghost, Some("settings"), self.t("settings"), false).clicked() { self.tab = Tab::Settings; }
+        });
         if self.pages.missing.as_ref().is_some_and(|m| m.len() == 3) {
             notice(ui, &pal, "key", self.t("addKeysHint"), |ui| { if btn_sm(ui, &pal, V::Solid, None, crate::i18n::tr("openSettings", en), false).clicked() { return true; } false }).then(|| self.tab = Tab::Settings);
         }
@@ -335,14 +343,15 @@ impl SiloApp {
         let cw = (ui.available_width() - 10.0 * (cols - 1) as f32) / cols as f32;
         for row in moods.chunks(cols) {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 for (id, ru, en_, ic, hue) in row {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 64.0), Sense::click());
                     let c = egui::ecolor::Hsva::new(hue / 360.0, if pal.dark { 0.45 } else { 0.35 }, if pal.dark { 0.42 } else { 0.85 }, 1.0);
                     let col: Color32 = c.into();
                     let h = ui.ctx().animate_bool(resp.id, resp.hovered());
-                    ui.painter().rect_filled(r, CornerRadius::same(12), mix(mix(pal.panel, col, 0.55), col, 0.25 * h));
-                    paint_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(14.0, 21.0), Vec2::splat(22.0)), ic, pal.fg, false);
-                    ui.painter().text(r.min + Vec2::new(46.0, 32.0), Align2::LEFT_CENTER, if en { *en_ } else { *ru }, bold(14.5), pal.fg);
+                    ui.painter().rect(r, CornerRadius::same(12), mix(mix(pal.panel, col, 0.18), pal.hover(), 0.35 * h), Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+                    paint_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(14.0, 22.0), Vec2::splat(20.0)), ic, pal.acc, false);
+                    paint_trunc(ui, r.min + Vec2::new(44.0, 32.0), if en { *en_ } else { *ru }, bold(14.0), pal.fg, (cw - 56.0).max(0.0), Align2::LEFT_CENTER);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         let mut seed = vec![id.to_string()];
                         seed.extend(self.prefs.tastes.iter().take(2).cloned());
@@ -503,12 +512,11 @@ impl SiloApp {
         ui.painter().rect_stroke(r, CornerRadius::same(16), Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
         let pc = Pos2::new(r.left() + 66.0, r.center().y);
         let pr = Rect::from_center_size(pc, Vec2::splat(76.0));
-        let h = ui.ctx().animate_bool(resp.id, resp.hovered() && !self.wave_starting);
-        ui.painter().circle_filled(pc, 38.0 + 2.0 * h, pal.acc);
+        ui.painter().circle_filled(pc, 38.0, pal.acc);
         if self.wave_starting { paint_spinner(ui, &pal, pr.shrink(22.0)); } else { paint_icon(ui.painter(), pr.shrink(24.0), "play", pal.on_acc, true); }
         let x = r.left() + 124.0;
         ui.painter().text(Pos2::new(x, r.top() + 38.0), Align2::LEFT_CENTER, kicker.to_uppercase(), FontId::proportional(12.0), pal.acc);
-        let title = self.t(if self.wave_starting { "echoBuilding" } else { "startEcho" });
+        let title = self.t("startEcho");
         paint_trunc(ui, Pos2::new(x, r.top() + 63.0), title, bold(22.0), pal.fg, (r.right() - x - 16.0).max(0.0), Align2::LEFT_CENTER);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !self.wave_starting, title));
         if !self.wave_starting && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1125,8 +1133,7 @@ impl SiloApp {
                 if self.playlists.is_empty() { ui.label(RichText::new(self.t("plNone")).color(pal.mut_)); }
                 for p in self.playlists.clone() {
                     let on = self.pages.pl_sel == Some(p.id);
-                    let r = btn_sized(ui, &pal, V::Nav, Some("playlist"), &p.name, on, 34.0, true);
-                    ui.painter().text(Pos2::new(r.rect.right() - 10.0, r.rect.center().y), Align2::RIGHT_CENTER, p.count.to_string(), FontId::proportional(12.0), pal.mut_);
+                    let r = btn_nav_count(ui, &pal, "playlist", &p.name, on, p.count as usize);
                     if r.clicked() { self.pages.pl_sel = Some(p.id); self.pages.pl_virt.clear(); self.pages.pl_tracks = None; }
                     if r.double_clicked() { let l = be::playlist_tracks(&self.be, p.id).unwrap_or_default(); if !l.is_empty() { self.play(l, 0, false); } }
                     let mut m = None;
@@ -1337,163 +1344,215 @@ impl SiloApp {
         let pal = self.pal;
         let en = self.en();
         page_head(ui, &pal, self.t("settings"), "", |_| {});
-        if self.pages.set_tab.is_empty() { self.pages.set_tab = "look".into(); }
+        // Старые адреса разделов остаются действительными для внутренних переходов.
+        let previous = self.pages.set_tab.clone();
+        let section = match previous.as_str() {
+            "taste" => "taste", "play" | "sound" => "play", "yt" => "yt",
+            "data" | "keys" | "help" => "data", _ => "look",
+        };
+        self.pages.set_tab = section.into();
         ui.horizontal_wrapped(|ui| {
-            for (k, key, ic) in [("look", "setLook", "sun"), ("taste", "setTaste", "heart"), ("play", "playbackTitle", "play"), ("sound", "setSound", "eq"), ("yt", "ytMode", "video"), ("keys", "keysTitle", "key"), ("game", "gameMode", "key"), ("data", "setData", "database"), ("help", "setHelp", "help")] {
-                if btn_sm(ui, &pal, V::Chip, Some(ic), crate::i18n::tr(key, en), self.pages.set_tab == k).clicked() { self.pages.set_tab = k.into(); }
+            for (key, ru, english, icon) in [
+                ("look", "Интерфейс", "Interface", "sun"),
+                ("taste", "Музыка и Эхо", "Music & Echo", "heart"),
+                ("play", "Воспроизведение и звук", "Playback & sound", "play"),
+                ("yt", "YouTube и видео", "YouTube & video", "video"),
+                ("data", "Данные и сервисы", "Data & services", "database"),
+            ] {
+                if btn_sm(ui, &pal, V::Chip, Some(icon), if en { english } else { ru }, section == key).clicked() {
+                    self.pages.set_tab = key.into();
+                    ui.scroll_to_cursor(Some(Align::TOP));
+                }
             }
         });
         ui.add_space(12.0);
         match self.pages.set_tab.clone().as_str() {
             "look" => {
-                h3(ui, &pal, self.t("theme"));
-                let cols = ((ui.available_width() + 10.0) / 190.0).floor().clamp(1.0, 7.0) as usize;
-                let cw = (ui.available_width() - 10.0 * (cols - 1) as f32) / cols as f32;
-                for row in THEMES.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        for t in row {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 92.0), Sense::click());
-                            let on = self.prefs.theme == t.0;
-                            let p = crate::theme::Pal::get(t.0);
-                            ui.painter().rect(r, CornerRadius::same(12), pal.raise(), Stroke::new(if on { 2.0 } else { 1.0 }, if on { pal.acc } else { pal.line }), egui::StrokeKind::Inside);
-                            let pv = Rect::from_min_size(r.min + Vec2::new(10.0, 10.0), Vec2::new(r.width() - 20.0, 44.0));
-                            ui.painter().rect_filled(pv, CornerRadius::same(8), p.bg);
-                            for k in 0..4 { ui.painter().rect_filled(Rect::from_min_size(pv.min + Vec2::new(10.0 + k as f32 * 22.0, 12.0 + (k % 2) as f32 * 6.0), Vec2::new(14.0, 14.0)), CornerRadius::same(7), p.acc); }
-                            ui.painter().text(Pos2::new(r.left() + 12.0, r.bottom() - 18.0), Align2::LEFT_CENTER, if en { t.2 } else { t.1 }, FontId::proportional(13.5), pal.fg);
-                            if on { paint_icon(ui.painter(), Rect::from_center_size(Pos2::new(r.right() - 20.0, r.bottom() - 18.0), Vec2::splat(16.0)), "check", pal.acc, false); }
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.prefs.theme = t.0.into(); }
-                        }
-                    });
-                    ui.add_space(8.0);
-                }
-                h3(ui, &pal, self.t("interfaceTitle"));
-                card(ui, &pal, ui.available_width(), |ui| {
-                    set_row(ui, &pal, crate::i18n::tr("lang", en), "", |ui| {
-                        egui::ComboBox::from_id_salt("uilang").selected_text(if en { "English" } else { "Русский" }).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.prefs.lang, "ru".into(), "Русский");
-                            ui.selectable_value(&mut self.prefs.lang, "en".into(), "English");
-                        });
-                    });
-                    let clips = self.prefs.clips_enabled;
-                    sw(ui, &pal, &mut self.prefs.clips_enabled, crate::i18n::tr("clipsEnabled", en), crate::i18n::tr("clipsEnabledHint", en));
-                    ui.add_enabled_ui(self.prefs.clips_enabled, |ui| {
-                        sw(ui, &pal, &mut self.prefs.show_video, crate::i18n::tr("showVideo", en), "");
-                    });
-                    if clips != self.prefs.clips_enabled {
-                        ui.ctx().request_repaint();
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(450));
-                    }
-                    sw(ui, &pal, &mut self.prefs.autostart, crate::i18n::tr("autostartOpt", en), "");
-                    sw(ui, &pal, &mut self.prefs.tray, crate::i18n::tr("tray", en), "");
-                });
+                self.settings_look(ui);
+                h3(ui, &pal, self.t("gameMode"));
+                if previous == "game" { ui.scroll_to_cursor(Some(Align::TOP)); }
+                self.settings_game(ui);
             }
-            "taste" => {
-                h3(ui, &pal, self.t("artistsTitle"));
-                let mut arts = self.prefs.artists.clone();
-                if self.artist_picker(ui, &mut arts) { self.prefs.artists = arts; }
-                h3(ui, &pal, self.t("diversityTitle"));
-                self.diversity_chips(ui);
-                ui.add_space(8.0);
-                let mut reset = false;
-                card(ui, &pal, ui.available_width(), |ui| {
-                    sw(ui, &pal, &mut self.prefs.lang_strict, crate::i18n::tr("langStrict", en), "");
-                    set_row(ui, &pal, crate::i18n::tr("resetTaste", en), crate::i18n::tr("resetBody", en), |ui| { if btn(ui, &pal, V::Solid, Some("refresh"), crate::i18n::tr("resetTaste", en), false).clicked() { reset = true; } });
-                });
-                if reset {
-                    self.asks.push(Ask::Confirm { title: self.t("resetTitle").into(), body: self.t("resetBody").into(), ok: self.t("confirm").into(), danger: true, check: Some((self.t("resetGroups").into(), false)), on_ok: Box::new(|a, groups| a.reset_taste(groups)) });
-                }
-            }
+            "taste" => self.settings_taste(ui),
             "play" => {
-                card(ui, &pal, ui.available_width(), |ui| {
-                    sw(ui, &pal, &mut self.prefs.autoplay, crate::i18n::tr("autoplay", en), "");
-                    sw(ui, &pal, &mut self.prefs.gapless, crate::i18n::tr("gapless", en), "");
-                    set_row(ui, &pal, crate::i18n::tr("crossfadeT", en), crate::i18n::tr("crossfadeHint", en), |ui| {
-                        let mut v = self.prefs.crossfade;
-                        let lbl = if v >= 0.5 { format!("{} {}", v.round(), crate::i18n::tr("sec", en)) } else { crate::i18n::tr("off", en).into() };
-                        ui.label(RichText::new(lbl).color(pal.mut_));
-                        if slider(ui, &pal, &mut v, 0.0, 12.0, 160.0, 0.0).1 { self.prefs.crossfade = v.round(); }
-                    });
-                    set_row(ui, &pal, crate::i18n::tr("speed", en), "", |ui| {
-                        for r in [2.0f32, 1.5, 1.25, 1.0, 0.75] { if btn_sm(ui, &pal, V::Chip, None, &format!("{r}×"), (self.prefs.rate - r).abs() < 0.01).clicked() { self.prefs.rate = r; } }
-                    });
-                    set_row(ui, &pal, crate::i18n::tr("quality", en), crate::i18n::tr("qualityNote", en), |ui| {
-                        let lbl = |q: &str| crate::i18n::tr(match q { "low" => "qLow", "high" => "qHigh", _ => "qNormal" }, en);
-                        egui::ComboBox::from_id_salt("q").selected_text(lbl(&self.prefs.quality)).show_ui(ui, |ui| { for q in ["low", "normal", "high"] { ui.selectable_value(&mut self.prefs.quality, q.into(), lbl(q)); } });
-                    });
-                });
-                ui.label(RichText::new(self.t("fxOnly")).color(pal.mut_).size(12.5));
-            }
-            "sound" => {
-                card(ui, &pal, ui.available_width(), |ui| {
-                    let ai_ready = self.enh.ready();
-                    set_row(ui, &pal, if en { "Audio upscaling" } else { "Апскейл звука" }, if en { "Weak: rebuilds the highs that compression cut off, in real time; sound below the cut-off is not changed. Medium: the Apollo neural network (download it below), a permanent mode. Strong is in development." } else { "Слабый: достраивает верх, срезанный сжатием, в реальном времени; звук ниже среза не меняется. Средний: нейросеть Apollo (скачивается ниже), постоянный режим. Сильный в разработке." }, |ui| {
-                        for (v, ru, enl) in [(3u8, "Сильный", "Strong"), (2, "Средний", "Medium"), (1, "Слабый", "Weak"), (0, "Нет", "Off")] {
-                            let enabled = v <= 1 || (v == 2 && ai_ready);
-                            let r = btn_sized(ui, &pal, V::Chip, None, if en { enl } else { ru }, self.prefs.upscale == v, 28.0, enabled);
-                            if v == 3 { r.clone().on_hover_text(if en { "In development" } else { "В разработке" }); }
-                            if v == 2 && !ai_ready { r.clone().on_hover_text(if en { "Download the enhancer below first" } else { "Сначала скачайте улучшитель ниже" }); }
-                            if r.clicked() && enabled { self.prefs.upscale = v; }
-                        }
-                    });
-                    ui.label(RichText::new(match self.prefs.upscale {
-                        1 => if en { "Weak: band up to 20.5 kHz, comparable to MP3 ≈256–320 kbps (equivalent by bandwidth, not the real stream bitrate)" } else { "Слабый: полоса до 20,5 кГц, по частотам как MP3 ≈256–320 кбит/с (эквивалент по полосе, не настоящий битрейт потока)" },
-                        2 => if en { "Medium: Apollo, band up to 22 kHz, comparable to MP3 ≈320 kbps (equivalent by bandwidth, not the real stream bitrate)" } else { "Средний: Apollo, полоса до 22 кГц, по частотам как MP3 ≈320 кбит/с (эквивалент по полосе, не настоящий битрейт потока)" },
-                        _ => if en { "Off: the sound is exactly what the source gives (YouTube usually ≈128–160 kbps)" } else { "Нет: звук ровно такой, как отдаёт источник (у YouTube обычно ≈128–160 кбит/с)" },
-                    }).color(pal.mut_).size(12.0));
-                    sw(ui, &pal, &mut self.prefs.normalize, crate::i18n::tr("normalize", en), crate::i18n::tr("normalizeHint", en));
-                    sw(ui, &pal, &mut self.prefs.eq_on, crate::i18n::tr("eqOn", en), "");
-                    let on = self.prefs.eq_on;
-                });
-                ui.add_space(8.0);
-                self.ai_tile(ui);
-                if self.prefs.eq_on {
-                    ui.add_space(8.0);
-                    card(ui, &pal, ui.available_width(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (k, v) in [("flat", [0.0; 10]), ("bass", [6., 5., 4., 2., 0., 0., 0., 0., 0., 0.]), ("vocal", [-2., -1., 0., 2., 4., 4., 3., 1., 0., -1.]), ("rock", [4., 3., 2., -1., -2., -1., 2., 3., 4., 4.]), ("treble", [0., 0., 0., 0., 0., 1., 3., 5., 6., 6.])] {
-                                if btn_sm(ui, &pal, V::Chip, None, crate::i18n::tr(k, en), self.prefs.eq == v.to_vec()).clicked() { self.prefs.eq = v.to_vec(); }
-                            }
-                        });
-                        ui.add_space(8.0);
-                        if self.prefs.eq.len() < 10 { self.prefs.eq.resize(10, 0.0); }
-                        eq_curve(ui, &pal, &self.prefs.eq);
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            for (i, f) in crate::audio::EQ_FREQS.iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    let v = self.prefs.eq[i];
-                                    ui.label(RichText::new(format!("{}{}", if v > 0.0 { "+" } else { "" }, v)).size(11.5).color(pal.mut_));
-                                    let mut x = v;
-                                    if vslider(ui, &pal, &mut x, -12.0, 12.0, 150.0).1 { self.prefs.eq[i] = x; }
-                                    ui.label(RichText::new(if *f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") }).size(11.0).color(pal.mut_));
-                                });
-                                ui.add_space(6.0);
-                            }
-                        });
-                    });
-                }
-                ui.label(RichText::new(self.t("fxOnly")).color(pal.mut_).size(12.5));
+                h3(ui, &pal, self.t("playbackTitle"));
+                self.settings_play(ui);
+                h3(ui, &pal, self.t("setSound"));
+                if previous == "sound" { ui.scroll_to_cursor(Some(Align::TOP)); }
+                self.settings_sound(ui);
             }
             "yt" => self.settings_yt(ui),
-            "game" => self.settings_game(ui),
-            "keys" => self.keys_ui(ui),
-            "data" => self.settings_data(ui),
             _ => {
-                h3(ui, &pal, self.t("hotkeysTitle"));
-                card(ui, &pal, ui.available_width(), |ui| {
-                    let keys: [(&str, &str); 19] = [("hkPlay", "Space"), ("hkNext", "Ctrl + →"), ("hkPrev", "Ctrl + ←"), ("hkSeek", "← →"), ("hkVol", "↑ ↓"), ("hkMute", "M"), ("hkLike", "L"), ("shuffle", "S"), ("repeat", "R"), ("queue", "Q"), ("lyrics", "T"), ("karaoke", "K"), ("video", "V"), ("search", "Ctrl + F"), ("search", "/"), ("settings", "Ctrl + ,"), ("hkTabs", "Ctrl + 1…9"), ("hkMove", "перетаскивание"), ("hkMenu", "ПКМ")];
-                    egui::Grid::new("keys").num_columns(2).spacing([40.0, 8.0]).show(ui, |ui| {
-                        for (k, v) in keys { ui.label(crate::i18n::tr(k, en)); ui.label(RichText::new(v).monospace().color(pal.acc)); ui.end_row(); }
-                    });
-                });
-                ui.label(RichText::new(self.t("globalKeys")).color(pal.mut_).size(12.5));
-                h3(ui, &pal, self.t("limitsTitle"));
-                ui.label(RichText::new(self.t("limits")).color(pal.mut_));
-                h3(ui, &pal, self.t("aboutApp"));
-                ui.label(RichText::new(format!("Silo Player {} · {} · {}", env!("CARGO_PKG_VERSION"), self.t("nativeBadge"), self.t("aboutText"))).color(pal.mut_));
-                ui.label(RichText::new("egui · symphonia · cpal · Media Foundation · WebView2 (только для официальных плееров)").color(pal.mut_).size(12.0));
+                self.settings_data(ui);
+                h3(ui, &pal, if en { "Music services and keys" } else { "Музыкальные сервисы и ключи" });
+                if previous == "keys" { ui.scroll_to_cursor(Some(Align::TOP)); }
+                self.keys_ui(ui);
+                h3(ui, &pal, self.t("setHelp"));
+                if previous == "help" { ui.scroll_to_cursor(Some(Align::TOP)); }
+                self.settings_help(ui);
             }
         }
+    }
+
+    fn settings_look(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let en = self.en();
+        h3(ui, &pal, self.t("theme"));
+        let cols = ((ui.available_width() + 10.0) / 190.0).floor().clamp(1.0, 7.0) as usize;
+        let cw = (ui.available_width() - 10.0 * (cols - 1) as f32) / cols as f32;
+        for row in THEMES.chunks(cols) {
+            ui.horizontal(|ui| {
+                for t in row {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 92.0), Sense::click());
+                    let on = self.prefs.theme == t.0;
+                    let p = crate::theme::Pal::get(t.0);
+                    ui.painter().rect(r, CornerRadius::same(12), pal.raise(), Stroke::new(if on { 2.0 } else { 1.0 }, if on { pal.acc } else { pal.line }), egui::StrokeKind::Inside);
+                    let pv = Rect::from_min_size(r.min + Vec2::new(10.0, 10.0), Vec2::new(r.width() - 20.0, 44.0));
+                    ui.painter().rect_filled(pv, CornerRadius::same(8), p.bg);
+                    for k in 0..4 { ui.painter().rect_filled(Rect::from_min_size(pv.min + Vec2::new(10.0 + k as f32 * 22.0, 12.0 + (k % 2) as f32 * 6.0), Vec2::new(14.0, 14.0)), CornerRadius::same(7), p.acc); }
+                    ui.painter().text(Pos2::new(r.left() + 12.0, r.bottom() - 18.0), Align2::LEFT_CENTER, if en { t.2 } else { t.1 }, FontId::proportional(13.5), pal.fg);
+                    if on { paint_icon(ui.painter(), Rect::from_center_size(Pos2::new(r.right() - 20.0, r.bottom() - 18.0), Vec2::splat(16.0)), "check", pal.acc, false); }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.prefs.theme = t.0.into(); }
+                }
+            });
+            ui.add_space(8.0);
+        }
+        h3(ui, &pal, self.t("interfaceTitle"));
+        card(ui, &pal, ui.available_width(), |ui| {
+            set_row(ui, &pal, crate::i18n::tr("lang", en), "", |ui| {
+                egui::ComboBox::from_id_salt("uilang").selected_text(if en { "English" } else { "Русский" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.prefs.lang, "ru".into(), "Русский");
+                    ui.selectable_value(&mut self.prefs.lang, "en".into(), "English");
+                });
+            });
+        });
+        h3(ui, &pal, if en { "Windows startup and tray" } else { "Запуск Windows и системный трей" });
+        card(ui, &pal, ui.available_width(), |ui| {
+            sw(ui, &pal, &mut self.prefs.autostart, crate::i18n::tr("autostartOpt", en), "");
+            sw(ui, &pal, &mut self.prefs.tray, crate::i18n::tr("tray", en), "");
+        });
+
+    }
+
+    fn settings_taste(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let en = self.en();
+        h3(ui, &pal, self.t("artistsTitle"));
+        let mut arts = self.prefs.artists.clone();
+        if self.artist_picker(ui, &mut arts) { self.prefs.artists = arts; }
+        h3(ui, &pal, self.t("diversityTitle"));
+        self.diversity_chips(ui);
+        ui.add_space(8.0);
+        let mut reset = false;
+        card(ui, &pal, ui.available_width(), |ui| {
+            sw(ui, &pal, &mut self.prefs.lang_strict, crate::i18n::tr("langStrict", en), "");
+            set_row(ui, &pal, crate::i18n::tr("resetTaste", en), crate::i18n::tr("resetBody", en), |ui| { if btn(ui, &pal, V::Solid, Some("refresh"), crate::i18n::tr("resetTaste", en), false).clicked() { reset = true; } });
+        });
+        if reset {
+            self.asks.push(Ask::Confirm { title: self.t("resetTitle").into(), body: self.t("resetBody").into(), ok: self.t("confirm").into(), danger: true, check: Some((self.t("resetGroups").into(), false)), on_ok: Box::new(|a, groups| a.reset_taste(groups)) });
+        }
+
+    }
+
+    fn settings_play(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let en = self.en();
+        card(ui, &pal, ui.available_width(), |ui| {
+            sw(ui, &pal, &mut self.prefs.autoplay, crate::i18n::tr("autoplay", en), "");
+            sw(ui, &pal, &mut self.prefs.gapless, crate::i18n::tr("gapless", en), "");
+            set_row(ui, &pal, crate::i18n::tr("crossfadeT", en), crate::i18n::tr("crossfadeHint", en), |ui| {
+                let mut v = self.prefs.crossfade;
+                let lbl = if v >= 0.5 { format!("{} {}", v.round(), crate::i18n::tr("sec", en)) } else { crate::i18n::tr("off", en).into() };
+                ui.label(RichText::new(lbl).color(pal.mut_));
+                if slider(ui, &pal, &mut v, 0.0, 12.0, 160.0, 0.0).1 { self.prefs.crossfade = v.round(); }
+            });
+            set_row(ui, &pal, crate::i18n::tr("speed", en), "", |ui| {
+                for r in [2.0f32, 1.5, 1.25, 1.0, 0.75] { if btn_sm(ui, &pal, V::Chip, None, &format!("{r}×"), (self.prefs.rate - r).abs() < 0.01).clicked() { self.prefs.rate = r; } }
+            });
+            set_row(ui, &pal, crate::i18n::tr("quality", en), crate::i18n::tr("qualityNote", en), |ui| {
+                let lbl = |q: &str| crate::i18n::tr(match q { "low" => "qLow", "high" => "qHigh", _ => "qNormal" }, en);
+                egui::ComboBox::from_id_salt("q").selected_text(lbl(&self.prefs.quality)).show_ui(ui, |ui| { for q in ["low", "normal", "high"] { ui.selectable_value(&mut self.prefs.quality, q.into(), lbl(q)); } });
+            });
+        });
+
+    }
+
+    fn settings_sound(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let en = self.en();
+        card(ui, &pal, ui.available_width(), |ui| {
+            let ai_ready = self.enh.ready();
+            set_row(ui, &pal, if en { "Audio upscaling" } else { "Апскейл звука" }, if en { "Weak: rebuilds the highs that compression cut off, in real time; sound below the cut-off is not changed. Medium: the Apollo neural network (download it below), a permanent mode. Strong is in development." } else { "Слабый: достраивает верх, срезанный сжатием, в реальном времени; звук ниже среза не меняется. Средний: нейросеть Apollo (скачивается ниже), постоянный режим. Сильный в разработке." }, |ui| {
+                for (v, ru, enl) in [(3u8, "Сильный", "Strong"), (2, "Средний", "Medium"), (1, "Слабый", "Weak"), (0, "Нет", "Off")] {
+                    let enabled = v <= 1 || (v == 2 && ai_ready);
+                    let r = btn_sized(ui, &pal, V::Chip, None, if en { enl } else { ru }, self.prefs.upscale == v, 28.0, enabled);
+                    if v == 3 { r.clone().on_hover_text(if en { "In development" } else { "В разработке" }); }
+                    if v == 2 && !ai_ready { r.clone().on_hover_text(if en { "Download the enhancer below first" } else { "Сначала скачайте улучшитель ниже" }); }
+                    if r.clicked() && enabled { self.prefs.upscale = v; }
+                }
+            });
+            ui.label(RichText::new(match self.prefs.upscale {
+                1 => if en { "Weak: band up to 20.5 kHz, comparable to MP3 ≈256–320 kbps (equivalent by bandwidth, not the real stream bitrate)" } else { "Слабый: полоса до 20,5 кГц, по частотам как MP3 ≈256–320 кбит/с (эквивалент по полосе, не настоящий битрейт потока)" },
+                2 => if en { "Medium: Apollo, band up to 22 kHz, comparable to MP3 ≈320 kbps (equivalent by bandwidth, not the real stream bitrate)" } else { "Средний: Apollo, полоса до 22 кГц, по частотам как MP3 ≈320 кбит/с (эквивалент по полосе, не настоящий битрейт потока)" },
+                _ => if en { "Off: the sound is exactly what the source gives (YouTube usually ≈128–160 kbps)" } else { "Нет: звук ровно такой, как отдаёт источник (у YouTube обычно ≈128–160 кбит/с)" },
+            }).color(pal.mut_).size(12.0));
+            sw(ui, &pal, &mut self.prefs.normalize, crate::i18n::tr("normalize", en), crate::i18n::tr("normalizeHint", en));
+            sw(ui, &pal, &mut self.prefs.eq_on, crate::i18n::tr("eqOn", en), "");
+            let on = self.prefs.eq_on;
+        });
+        ui.add_space(8.0);
+        self.ai_tile(ui);
+        if self.prefs.eq_on {
+            ui.add_space(8.0);
+            card(ui, &pal, ui.available_width(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (k, v) in [("flat", [0.0; 10]), ("bass", [6., 5., 4., 2., 0., 0., 0., 0., 0., 0.]), ("vocal", [-2., -1., 0., 2., 4., 4., 3., 1., 0., -1.]), ("rock", [4., 3., 2., -1., -2., -1., 2., 3., 4., 4.]), ("treble", [0., 0., 0., 0., 0., 1., 3., 5., 6., 6.])] {
+                        if btn_sm(ui, &pal, V::Chip, None, crate::i18n::tr(k, en), self.prefs.eq == v.to_vec()).clicked() { self.prefs.eq = v.to_vec(); }
+                    }
+                });
+                ui.add_space(8.0);
+                if self.prefs.eq.len() < 10 { self.prefs.eq.resize(10, 0.0); }
+                eq_curve(ui, &pal, &self.prefs.eq);
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, f) in crate::audio::EQ_FREQS.iter().enumerate() {
+                        ui.vertical(|ui| {
+                            let v = self.prefs.eq[i];
+                            ui.label(RichText::new(format!("{}{}", if v > 0.0 { "+" } else { "" }, v)).size(11.5).color(pal.mut_));
+                            let mut x = v;
+                            if vslider(ui, &pal, &mut x, -12.0, 12.0, 150.0).1 { self.prefs.eq[i] = x; }
+                            ui.label(RichText::new(if *f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") }).size(11.0).color(pal.mut_));
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+        }
+        ui.label(RichText::new(self.t("fxOnly")).color(pal.mut_).size(12.5));
+
+    }
+
+    fn settings_help(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let en = self.en();
+        h3(ui, &pal, self.t("hotkeysTitle"));
+        card(ui, &pal, ui.available_width(), |ui| {
+            let keys: [(&str, &str); 19] = [("hkPlay", "Space"), ("hkNext", "Ctrl + →"), ("hkPrev", "Ctrl + ←"), ("hkSeek", "← →"), ("hkVol", "↑ ↓"), ("hkMute", "M"), ("hkLike", "L"), ("shuffle", "S"), ("repeat", "R"), ("queue", "Q"), ("lyrics", "T"), ("karaoke", "K"), ("video", "V"), ("search", "Ctrl + F"), ("search", "/"), ("settings", "Ctrl + ,"), ("hkTabs", "Ctrl + 1…9"), ("hkMove", if en { "drag" } else { "перетаскивание" }), ("hkMenu", if en { "right-click" } else { "ПКМ" })];
+            egui::Grid::new("keys").num_columns(2).spacing([40.0, 8.0]).show(ui, |ui| {
+                for (k, v) in keys { ui.label(crate::i18n::tr(k, en)); ui.label(RichText::new(v).monospace().color(pal.acc)); ui.end_row(); }
+            });
+        });
+        ui.label(RichText::new(self.t("globalKeys")).color(pal.mut_).size(12.5));
+        h3(ui, &pal, if en { "Diagnostics" } else { "Диагностика" });
+        card(ui, &pal, ui.available_width(), |ui| {
+            sw(ui, &pal, &mut self.prefs.show_errors, if en { "Show error messages (for developers)" } else { "Показывать сообщения об ошибках (для разработчика)" }, if en { "Errors are always written to diag.log in the app data folder" } else { "Ошибки всегда пишутся в diag.log в папке данных приложения" });
+        });
+        h3(ui, &pal, self.t("limitsTitle"));
+        ui.label(RichText::new(self.t("limits")).color(pal.mut_));
+        h3(ui, &pal, self.t("aboutApp"));
+        ui.label(RichText::new(format!("Silo Player {} · {} · {}", env!("CARGO_PKG_VERSION"), self.t("nativeBadge"), self.t("aboutText"))).color(pal.mut_));
+        ui.label(RichText::new(if en { "egui · symphonia · cpal · Media Foundation · WebView2 (official players only)" } else { "egui · symphonia · cpal · Media Foundation · WebView2 (только для официальных плееров)" }).color(pal.mut_).size(12.0));
+
     }
 
     /// Плашка «Средний»: нейросеть Apollo. Скачивание и установка запускаются кнопкой, удаляются одной кнопкой.
@@ -1650,9 +1709,19 @@ impl SiloApp {
     fn settings_yt(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let en = self.en();
-        h3(ui, &pal, self.t("networkTitle"));
-        ui.label(self.t("networkHint"));
-        h3(ui, &pal, self.t("ytMode"));
+        h3(ui, &pal, if en { "Video" } else { "Видео" });
+        card(ui, &pal, ui.available_width(), |ui| {
+            let clips = self.prefs.clips_enabled;
+            sw(ui, &pal, &mut self.prefs.clips_enabled, crate::i18n::tr("clipsEnabled", en), crate::i18n::tr("clipsEnabledHint", en));
+            ui.add_enabled_ui(self.prefs.clips_enabled, |ui| {
+                sw(ui, &pal, &mut self.prefs.show_video, crate::i18n::tr("showVideo", en), "");
+            });
+            if clips != self.prefs.clips_enabled {
+                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(450));
+            }
+        });
+        h3(ui, &pal, if en { "YouTube playback" } else { "Воспроизведение YouTube" });
         card(ui, &pal, ui.available_width(), |ui| {
             for (m, k, h) in [("ytdlp", "ytModeDlp", "ytModeDlpHint"), ("embed", "ytModeEmbed", "ytModeEmbedHint")] {
                 let on = self.prefs.yt_mode == m;
@@ -1669,8 +1738,8 @@ impl SiloApp {
             card(ui, &pal, ui.available_width(), |ui| {
                 ui.label(RichText::new(crate::i18n::tr("ytDlpPath", en)).color(pal.mut_));
                 let mut check = false;
-                ui.horizontal(|ui| {
-                    field(ui, &pal, &mut self.prefs.ytdlp_path, "C:\\Tools\\yt-dlp.exe", Some("folder"), (ui.available_width() - 260.0).max(200.0), "ytdlp-path");
+                ui.horizontal_wrapped(|ui| {
+                    field(ui, &pal, &mut self.prefs.ytdlp_path, "C:\\Tools\\yt-dlp.exe", Some("folder"), (ui.available_width() - 260.0).max(120.0), "ytdlp-path");
                     if btn(ui, &pal, V::Solid, None, "…", false).clicked() { if let Some(p) = rfd::FileDialog::new().add_filter("yt-dlp", &["exe"]).pick_file() { self.prefs.ytdlp_path = p.display().to_string(); } }
                     if btn(ui, &pal, V::Solid, None, crate::i18n::tr("ytDlpCheck", en), false).clicked() { check = true; }
                 });
@@ -1688,9 +1757,6 @@ impl SiloApp {
                 match &self.ytdlp_ok { Some(Ok(s)) => { ui.label(RichText::new(s).color(pal.ok())); } Some(Err(e)) => { ui.label(RichText::new(e).color(pal.danger())); } None => {} }
                 if self.ytdlp_exe().is_some() && btn(ui, &pal, V::Solid, Some("refresh"), crate::i18n::tr("ytDlpUpdate", en), false).clicked() { self.update_ytdlp(); }
                 self.youtube_browser_ui(ui, false);
-                ui.add_space(6.0);
-                sw(ui, &pal, &mut self.prefs.show_errors, if en { "Show error messages (for developers)" } else { "Показывать сообщения об ошибках (для разработчика)" }, if en { "Errors are always written to diag.log in the app data folder" } else { "Ошибки всегда пишутся в diag.log в папке данных приложения" });
-
             });
         }
     }
@@ -1790,8 +1856,9 @@ impl SiloApp {
             ui.label(RichText::new(if en { "Free music libraries" } else { "Бесплатные библиотеки музыки" }).font(bold(15.0)));
             ui.label(RichText::new(if en { "Internet Archive and ccMixter: music under open licenses. Find and download tracks; they will play offline from Downloads." } else { "Internet Archive и ccMixter: музыка под открытыми лицензиями. Найдите и скачайте треки, они будут играть без интернета из раздела «Скачано»." }).color(pal.mut_).size(12.5));
             let mut find = false;
-            ui.horizontal(|ui| {
-                let r = field(ui, &pal, &mut self.pages.lib_q, if en { "Genre, artist, album…" } else { "Жанр, исполнитель, альбом…" }, Some("search"), 320.0, "lib-q");
+            ui.horizontal_wrapped(|ui| {
+                let w = (ui.available_width() - 90.0).clamp(100.0, 320.0);
+                let r = field(ui, &pal, &mut self.pages.lib_q, if en { "Genre, artist, album…" } else { "Жанр, исполнитель, альбом…" }, Some("search"), w, "lib-q");
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { find = true; }
                 if self.pages.lib_busy { spinner(ui, &pal, 18.0); } else if btn_sm(ui, &pal, V::Solid, None, if en { "Find" } else { "Найти" }, false).clicked() { find = true; }
             });
