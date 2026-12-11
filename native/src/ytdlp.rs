@@ -153,6 +153,10 @@ fn add_browser_arg(command: &mut Command, browser: Option<Browser>, local: &std:
     command.args(["--cookies-from-browser", &profile]);
 }
 
+pub fn browser_read_failed(error: &str) -> bool {
+    error.contains("Failed to decrypt with DPAPI") || error.contains("Could not copy Chrome cookie database")
+}
+
 /// Папка генератора PO-токенов (bgutil-ytdlp-pot-provider/server), её кладёт установщик рядом с программой.
 fn pot_home() -> Option<PathBuf> {
     let d = std::env::current_exe().ok()?.parent()?.join("pot").join("server");
@@ -163,9 +167,10 @@ fn pot_home() -> Option<PathBuf> {
 /// PO-токены выдаёт локальный сервер bgutil (127.0.0.1:4416), плагин yt-dlp находит его сам.
 fn media(exe: &str, attempt: usize) -> Command {
     let mut c = base(exe);
-    c.args(["--socket-timeout", "8", "--retries", "1", "--extractor-retries", "0", "--extractor-args", CLIENTS[attempt.min(2)]]);
+    let client = if attempt == 3 { 0 } else { attempt.min(2) };
+    c.args(["--socket-timeout", "8", "--retries", "1", "--extractor-retries", "0", "--extractor-args", CLIENTS[client]]);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    add_browser_arg(&mut c, browser_session(), &local);
+    add_browser_arg(&mut c, if attempt == 3 { None } else { browser_session() }, &local);
     c
 }
 
@@ -291,9 +296,10 @@ pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cance
     // подготовка наперёд: при отказе YouTube ждём и повторяем другим клиентом (до двух повторов)
     let mut err = String::new();
     let mut ok = false;
-    for attempt in 0..3 {
+    let mut attempt = 0;
+    while attempt < 4 {
         if cancelled() { break; }
-        if attempt > 0 {
+        if attempt > 0 && attempt < 3 {
             let until = Instant::now() + Duration::from_millis(1500 * attempt);
             while Instant::now() < until && !cancelled() { std::thread::sleep(Duration::from_millis(50)); }
             if cancelled() { break; }
@@ -309,6 +315,11 @@ pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cance
         err = last_line(&stderr);
         crate::app::diag(&format!("подготовка {vid}, попытка {}: {err}", attempt + 1));
         if requires_youtube_signin(&err) { break; }
+        if attempt < 3 && browser_session().is_some() && browser_read_failed(&err) {
+            crate::app::diag(&format!("подготовка {vid}: ошибка чтения браузера, одна попытка без браузерной сессии"));
+            attempt = 3;
+        } else if attempt >= 2 { break; }
+        else { attempt += 1; }
     }
     if !ok || cancelled() {
         let _ = std::fs::remove_file(out);
@@ -471,6 +482,14 @@ pub fn song_search_url(q: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_read_failures_are_distinct_from_youtube_failures() {
+        assert!(browser_read_failed("ERROR: Failed to decrypt with DPAPI."));
+        assert!(browser_read_failed("ERROR: Could not copy Chrome cookie database."));
+        assert!(!browser_read_failed("ERROR: HTTP Error 403: Forbidden"));
+        assert!(!browser_read_failed("ERROR: Requested format is not available"));
+    }
 
     #[test]
     fn disabled_video_does_not_spawn_its_extractor() {

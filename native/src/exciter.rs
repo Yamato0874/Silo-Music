@@ -121,7 +121,7 @@ impl Bwe {
                 sum += ch.s[k] - ch.s[k + W];
             }
             // достраиваем, только если срез заметно ниже 20,5 кГц и выше 6 кГц
-            if kc_meas > 0 && kc_meas + 24 < kmax && kc_meas as f32 * bin_hz > 6000.0 { target = 1.0; }
+            if kc_meas > 0 && kc_meas + 24 < kmax && kc_meas as f32 * bin_hz > 6000.0 { target = 0.5; }
         }
         if target > 0.0 {
             if ch.ext < 0.001 { ch.kc = kc_meas as f32; } else { ch.kc += 0.2 * (kc_meas as f32 - ch.kc); }
@@ -283,6 +283,15 @@ mod tests {
     fn rebuilds_top_above_16k_cut_48000() { check_cut(48000.0, 16000.0); }
     #[test]
     fn rebuilds_top_above_14k_cut() { check_cut(44100.0, 14000.0); }
+
+    #[test]
+    fn weak_extension_settles_at_half_strength() {
+        let fs = 44100.0;
+        let x = pink_noise_cut(1 << 17, fs, 16000.0, 0.1, 99);
+        let mut b = Bwe::new(fs as f32, 12.0);
+        run_stereo(&mut b, &x);
+        for ch in &b.ch { assert!((ch.ext - 0.5).abs() < 1e-6, "extension: {}", ch.ext); }
+    }
 
     /// низкий срез (6,5–11 кГц, старые mp3 и видео YouTube низкого качества): раньше индекс уходил ниже нуля и программа падала
     #[test]

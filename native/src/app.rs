@@ -238,8 +238,6 @@ impl SiloApp {
         eng.set_repaint(Box::new(move || c2.request_repaint()));
         let (tx, rx) = std::sync::mpsc::channel();
         let prefs: Prefs = be::get_setting(&be, "prefs".into()).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
-        let mut prefs = prefs;
-        if !prefs.yt_default_v2 { prefs.yt_mode = "ytdlp".into(); prefs.yt_default_v2 = true; }
         crate::ytdlp::set_browser_session(prefs.ytdlp_browser);
         let pal = Pal::get(&prefs.theme);
         pal.apply(&ctx);
@@ -902,7 +900,13 @@ impl SiloApp {
                         let n = *self.yt_retry.get(&c.id).unwrap_or(&0);
                         diag(&format!("yt-dlp не отдал звук ({}, попытка {}): {m}", c.id, n + 1));
                         if crate::ytdlp::requires_youtube_signin(&m) { self.yt_signin.insert(c.id.clone()); }
-                        if n < 2 && !self.yt_signin.contains(&c.id) {
+                        if n < 3 && crate::ytdlp::browser_session().is_some() && crate::ytdlp::browser_read_failed(&m) {
+                            diag(&format!("yt-dlp ({}): ошибка чтения браузера, одна попытка без браузерной сессии", c.id));
+                            self.pending_start = Some(TrackStart { id: c.id.clone(), position: 0.0, playing });
+                            self.yt_retry.insert(c.id.clone(), 3);
+                            self.yt_alt.insert(c.id.clone(), 3);
+                            self.yt_retry_at = Some((c.id.clone(), now + 0.3));
+                        } else if n < 2 && !self.yt_signin.contains(&c.id) {
                             self.pending_start = Some(TrackStart { id: c.id.clone(), position: 0.0, playing });
                             self.yt_retry.insert(c.id.clone(), n + 1);
                             self.yt_alt.insert(c.id.clone(), n + 1);
@@ -1326,6 +1330,19 @@ pub fn diag(msg: &str) {
 #[cfg(test)]
 mod video_preferences_tests {
     use super::Prefs;
+
+    #[test]
+    fn existing_youtube_mode_and_preferences_round_trip() {
+        let prefs: Prefs = serde_json::from_str(r#"{"ytMode":"embed","ytDefaultV2":false,"ytdlpVideo":false,"showVideo":true,"ytdlpPath":"custom.exe","volume":0.4}"#).unwrap();
+        assert_eq!(prefs.yt_mode, "embed");
+        assert!(!prefs.clips_enabled);
+        assert!(prefs.show_video);
+        assert_eq!(prefs.ytdlp_path, "custom.exe");
+        assert_eq!(prefs.volume, 0.4);
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["ytMode"], "embed");
+        assert_eq!(saved["ytdlpVideo"], false);
+    }
 
     #[test]
     fn disabled_clips_hide_video_in_and_out_of_game_mode() {

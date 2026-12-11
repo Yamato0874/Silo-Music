@@ -2033,8 +2033,7 @@ impl SiloApp {
     pub fn onboarding(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         let redo = self.pages.onb_redo;
-        // Выбор браузера обязателен при первом запуске и пропускается при повторной настройке.
-        if self.pages.onb_browser.is_none() { self.pages.onb_browser = Some(!redo); if redo { self.pages.onb_step = 2; } }
+        if self.pages.onb_browser.is_none() { self.pages.onb_browser = Some(false); if redo { self.pages.onb_step = 2; } }
         let en = self.en();
         let area = ui.available_rect_before_wrap();
         let w = 760.0f32.min(area.width() - 40.0);
@@ -2046,16 +2045,6 @@ impl SiloApp {
                     ui.set_width(w - 56.0);
                     ui.vertical(|ui| {
                     ui.set_width(w - 56.0);
-                    if self.pages.onb_browser == Some(true) {
-                        ui.label(RichText::new(self.t("ytDlpBrowser")).font(bold(24.0)));
-                        ui.horizontal(|ui| {
-                            if btn_sm(ui, &pal, V::Chip, None, "Русский", !en).clicked() { self.prefs.lang = "ru".into(); }
-                            if btn_sm(ui, &pal, V::Chip, None, "English", en).clicked() { self.prefs.lang = "en".into(); }
-                        });
-                        ui.add_space(8.0);
-                        self.youtube_browser_ui(ui, true);
-                        return;
-                    }
                     // полоска шагов знакомства (текущий шаг подсвечен)
                     {
                         let total = 7usize;
