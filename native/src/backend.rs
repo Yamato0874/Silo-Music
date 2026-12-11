@@ -433,6 +433,18 @@ pub async fn search_music_online(s: &App, exe: Option<String>, q: &str, cancel: 
     let path = crate::ytdlp::find("").ok_or("Для поиска музыки на YouTube нужен yt-dlp или ключ YouTube API.")?;
     search_with_ytdlp(s, path.to_string_lossy().into_owned(), q, cancel).await
 }
+
+async fn echo_youtube_tracks(s: &App, mode: Option<String>, key: &str, text: &str, region: &str, fav: &[String]) -> R<Vec<Track>> {
+    match mode {
+        Some(exe) => {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut tracks = search_music_online(s, Some(exe), text, cancel).await?;
+            tracks.retain(|t| t.duration == 0 || (60..=720).contains(&t.duration));
+            Ok(tracks)
+        }
+        None => yt_genre_tracks(s, key, text, region, fav).await,
+    }
+}
 static FREE_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Трек Deezer → видео YouTube при нажатии play. Порядок: кэш в базе → YouTube Data API (1 поиск) → Piped/Invidious.
 /// Метаданные (название, исполнитель, обложка, длительность) остаются от Deezer. Не нашлось — играет 30-секундное превью.
@@ -848,7 +860,8 @@ pub async fn echo_mix(
     let yt_key = setting(&s, "youtube_api_key")?;
     let (sc_id, sc_sec) = (setting(&s, "soundcloud_client_id")?, setting(&s, "soundcloud_client_secret")?);
     let has_jam = !id.trim().is_empty();
-    let has_yt = !yt_key.trim().is_empty();
+    let yt_mode = ytdlp_mode();
+    let has_yt = yt_mode.is_some() || !yt_key.trim().is_empty();
     let has_sc = !sc_id.trim().is_empty() && !sc_sec.trim().is_empty();
     let mut out_info = EchoOut::default();
     if !has_jam { out_info.missing.push("jamendo".into()); }
@@ -923,7 +936,7 @@ pub async fn echo_mix(
         // при исчерпанной квоте тихо пропускаем (сообщение один раз)
         // источники опрашиваются параллельно: подборка собирается быстрее
         let region = match seed_lang.as_deref() { Some("en") => "US", Some("de") => "DE", Some("fr") => "FR", Some("es") => "ES", _ => "RU" };
-        let yt_f = async { if pos == Some(0) && has_yt { Some(yt_genre_tracks(&s, &yt_key, &text, region, &fav).await) } else { None } };
+        let yt_f = async { if pos == Some(0) && has_yt { Some(echo_youtube_tracks(&s, yt_mode.clone(), &yt_key, &text, region, &fav).await) } else { None } };
         let sc_f = async { if ext && has_sc { Some(soundcloud::search(&sc_id, &sc_sec, &text, 10).await) } else { None } };
         let jam_f = async { if has_jam { jamendo::search(&id, &p).await } else { Ok(vec![]) } };
         let (ytr, scr, jam) = futures::join!(yt_f, sc_f, jam_f);
@@ -1173,6 +1186,19 @@ pub mod ytw {
 #[cfg(test)]
 mod echo_artist_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn echo_ytdlp_search_works_without_api_key_and_filters_long_videos() {
+        let app = App { db: Mutex::new(Db::open(std::path::Path::new(":memory:")).unwrap()), music_dir: PathBuf::new() };
+        let mut song = Track::stub("song", vec![]);
+        song.duration = 180;
+        let mut video = Track::stub("video", vec![]);
+        video.duration = 3600;
+        db(&app).cache_put("yt:dlp:songs:rock music", &serde_json::to_string(&vec![song, video]).unwrap()).unwrap();
+        let tracks = echo_youtube_tracks(&app, Some("unused".into()), "", "rock music", "RU", &[]).await.unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "song");
+    }
 
     fn track(artist: &str) -> Track {
         let mut track = Track::stub(artist, vec![]);
