@@ -48,7 +48,7 @@
 | uv | менеджер Python для установки нейросети | MIT или Apache-2.0 | github.com/astral-sh/uv (кнопка «Скачать и установить» в Настройках → Звук) |
 | Python 3.10 (сборки python-build-standalone) | среда для нейросети | PSF-2.0 | через uv |
 | PyTorch 2.0, torchaudio | запуск нейросети (с поддержкой видеокарт NVIDIA, CUDA 11.8) | BSD-3-Clause (CUDA-библиотеки NVIDIA внутри колёс: лицензия NVIDIA) | download.pytorch.org |
-| Apollo (код и веса) | «Средний» апскейл: восстановление музыки после сжатия | CC BY-SA 4.0 | github.com/JusperLee/Apollo, huggingface.co/JusperLee/Apollo |
+| Apollo (код и веса) | Apollo: восстановление музыки после сжатия | CC BY-SA 4.0 | github.com/JusperLee/Apollo, huggingface.co/JusperLee/Apollo |
 
 Apollo: автор JusperLee (github.com/JusperLee/Apollo), лицензия CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/. Программа запускает Apollo как отдельный процесс и не изменяет его; результат (улучшенные файлы) хранится только у пользователя в кэше.
 
@@ -379,6 +379,10 @@ Apollo: автор JusperLee (github.com/JusperLee/Apollo), лицензия CC 
 | zopfli | 0.8.4 | Apache-2.0 | https://github.com/zopfli-rs/zopfli |
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
+
+## Node.js 24.24.0
+
+Исполняемый файл Node.js поставляется с оригинальной лицензией в `runtime/LICENSE`. [Исходный код и официальный архив](https://nodejs.org/dist/v24.24.0/).
 
 ## bgutil-ytdlp-pot-provider 2.0.2
 

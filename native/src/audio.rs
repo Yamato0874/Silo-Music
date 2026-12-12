@@ -94,7 +94,7 @@ pub struct Fx {
     pub eq_on: bool,
     pub eq: [f32; 10],
     pub normalize: bool,
-    /// апскейл: 0 нет, 1 слабый (sinc-пересэмплер + эксайтер), 2 средний, 3 сильный (пока как слабый)
+    /// апскейл: 0 нет, 1 мягкий, 2 Apollo, 3 средний (сцена и динамика)
     pub upscale: u8,
 }
 
@@ -357,6 +357,90 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(dev: &cpal::Device, confi
     ).ok()
 }
 
+#[derive(Default)]
+struct Stage {
+    bass: [f32; 2],
+    body: [f32; 2],
+    fast: f32,
+    slow: f32,
+}
+
+impl Stage {
+    fn process(&mut self, stereo: &mut [f32], rate: f32) {
+        let pole = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz / rate).exp();
+        let (low, high, attack, release) = (pole(155.0), pole(4200.0), pole(110.0), pole(3.0));
+        for pair in stereo.chunks_exact_mut(2) {
+            // Linked envelopes preserve the stereo image. Only attenuate quiet treble.
+            let level = pair[0].abs().max(pair[1].abs());
+            self.fast += attack * (level - self.fast);
+            self.slow += release * (level - self.slow);
+            let activity = ((self.fast.max(self.slow) - 0.001) / 0.009).clamp(0.0, 1.0);
+            let punch = ((self.fast - self.slow) / (self.slow + 0.025)).clamp(0.0, 1.0);
+            let mut upper = [0.0; 2];
+            for c in 0..2 {
+                self.bass[c] += low * (pair[c] - self.bass[c]);
+                self.body[c] += high * (pair[c] - self.body[c]);
+                let air = pair[c] - self.body[c];
+                upper[c] = self.body[c] - self.bass[c] + air * (0.25 + 0.88 * activity);
+            }
+            // Widen above the bass range only. The side term cancels on mono playback.
+            let side = 0.17 * activity * (upper[0] - upper[1]);
+            let gain = 0.94 + 0.16 * punch;
+            pair[0] = gain * (1.21 * self.bass[0] + upper[0] + side);
+            pair[1] = gain * (1.21 * self.bass[1] + upper[1] - side);
+        }
+    }
+}
+
+// Stereo-linked dynamic EQ. Keep the low end and transients at their original level.
+// Coefficients and filter state are retained across callback boundaries.
+#[derive(Default)]
+struct Gentle {
+    rate: f32,
+    presence: [Biquad; 2],
+    air: [Biquad; 2],
+    side_low: f32,
+    mid_env: f32,
+    side_env: f32,
+    edge_env: f32,
+    level: f32,
+}
+
+impl Gentle {
+    fn process(&mut self, stereo: &mut [f32], rate: f32) {
+        if self.rate != rate {
+            *self = Self { rate, ..Self::default() };
+            for f in &mut self.presence { f.set(5, 3450.0, 0.0, 0.95, rate); }
+            for f in &mut self.air { f.set(2, 6500.0, -6.0, 1.0, rate); }
+        }
+        let pole = |seconds: f32| 1.0 - (-1.0 / (rate * seconds)).exp();
+        let (fast, slow, width) = (pole(0.006), pole(0.13), pole(0.09));
+        let low = pole(1.0 / (std::f32::consts::TAU * 220.0));
+        for p in stereo.chunks_exact_mut(2) {
+            let mid = 0.5 * (p[0] + p[1]);
+            let side = 0.5 * (p[0] - p[1]);
+            self.side_low += low * (side - self.side_low);
+            self.mid_env += width * (mid.abs() - self.mid_env);
+            self.side_env += width * (side.abs() - self.side_env);
+            let wide = self.side_env / (self.mid_env + 0.0001);
+            let extra = (side - self.side_low) * 0.135 * (1.0 - wide).clamp(0.0, 1.0);
+            let edge = [self.presence[0].run(p[0]), self.presence[1].run(p[1])];
+            let edge_level = edge[0].abs().max(edge[1].abs());
+            let peak = p[0].abs().max(p[1].abs());
+            self.level += (peak - self.level) * if peak > self.level { fast } else { slow };
+            self.edge_env += (edge_level - self.edge_env) * if edge_level > self.edge_env { fast } else { slow };
+            let harsh = ((self.edge_env / (self.level + 0.012) - 0.38) * 2.0).clamp(0.0, 1.0);
+            let quiet = (1.0 - self.level / 0.008).clamp(0.0, 1.0);
+            for c in 0..2 {
+                let softer = self.air[c].run(p[c]);
+                p[c] += quiet * (softer - p[c]) - 0.22 * harsh * edge[c];
+            }
+            p[0] += extra;
+            p[1] -= extra;
+        }
+    }
+}
+
 /// Микшер внутри колбэка вывода: две деки, кроссфейд, эквалайзер, компрессор, громкость с плавным нарастанием.
 struct Mixer {
     sh: Arc<Shared>,
@@ -375,11 +459,13 @@ struct Mixer {
     bwe: crate::exciter::Bwe,
     bwe_rate: u32,
     bwe_on: bool,
+    stage: Stage,
+    gentle: Gentle,
 }
 
 impl Mixer {
     fn new(sh: Arc<Shared>) -> Mixer {
-        Mixer { sh, out: vec![], tmp: vec![], eq: [[Biquad::default(); 2]; 10], fx: Fx::default(), fx_ver: 0, comp_env: 0.0, eq_cur: [0.0; 10], eq_pre: 1.0, eq_rate: 0, gain: 0.0, bwe: crate::exciter::Bwe::new(48000.0, 12.0), bwe_rate: 48000, bwe_on: false }
+        Mixer { sh, out: vec![], tmp: vec![], eq: [[Biquad::default(); 2]; 10], fx: Fx::default(), fx_ver: 0, comp_env: 0.0, eq_cur: [0.0; 10], eq_pre: 1.0, eq_rate: 0, gain: 0.0, bwe: crate::exciter::Bwe::new(48000.0, 12.0), bwe_rate: 48000, bwe_on: false, stage: Stage::default(), gentle: Gentle::default() }
     }
     fn pull(deck: &Deck, dst: &mut [f32]) -> usize {
         let Ok(mut b) = deck.buf.try_lock() else { return 0 };
@@ -496,10 +582,19 @@ impl Mixer {
         }
         // «Слабый» апскейл: достраиваем верх, срезанный сжатием (до эквалайзера, чтобы он видел уже готовый звук)
         if self.fx.upscale > 0 {
-            if self.bwe_rate != rate { self.bwe.set_rate(rate as f32); self.bwe_rate = rate; }
-            if self.sh.bwe_reset.swap(false, Relaxed) || !self.bwe_on { self.bwe.reset(); }
+            let strong = self.fx.upscale == 3;
+            self.bwe.set_punchy(strong);
+            if self.bwe_rate != rate { self.stage = Stage::default(); self.bwe.set_rate(rate as f32); self.bwe_rate = rate; }
+            if self.sh.bwe_reset.swap(false, Relaxed) || !self.bwe_on { self.bwe.reset(); self.stage = Stage::default(); self.gentle = Gentle::default(); }
             self.bwe_on = true;
             self.bwe.process(&mut self.out[..n]);
+            if strong {
+                self.stage.process(&mut self.out[..n], rate as f32);
+                self.gentle = Gentle::default();
+            } else {
+                self.gentle.process(&mut self.out[..n], rate as f32);
+                self.stage = Stage::default();
+            }
         } else { self.bwe_on = false; self.sh.bwe_reset.store(false, Relaxed); }
         // цель: усиления из настроек (или нули при выключенном EQ); текущие значения плавно (около 30 мс) идут к цели,
         // коэффициенты пересчитываются только пока идёт переход; предусиление не даёт сумме полос уйти в клиппинг
@@ -1113,7 +1208,46 @@ mod mixer_tests {
         out
     }
 
-    /// Уровень «Нет» не трогает звук, «Слабый» достраивает срезанный верх и не меняет остальное (через настоящий микшер).
+    #[test]
+    fn sound_upgrade_stage() {
+        let tone = |hz: f32, amp: f32| (0..48000).map(|i|
+            amp * (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin()).collect::<Vec<_>>();
+        let rms = |v: &[f32]| (v.iter().map(|x| x*x).sum::<f32>() / v.len() as f32).sqrt();
+        let hiss = tone(14000.0, 0.0007);
+        let wet = render_level(3, &hiss, 48000);
+        let noise = rms(&wet[8192..]) / rms(&hiss);
+        let mut sides: Vec<_> = tone(1500.0, 0.1).into_iter().flat_map(|x| [x, -x]).collect();
+        let dry = rms(&sides);
+        Stage::default().process(&mut sides, 48000.0);
+        let width = rms(&sides[16384..]) / dry;
+        eprintln!("hiss ratio={noise:.3}, side ratio={width:.3}");
+        assert!(noise < 0.65 && noise > 0.1 && width > 1.15);
+        assert!(sides.chunks_exact(2).all(|p| (p[0]+p[1]).abs() < 1e-6));
+        let loud = render_level(3, &tone(80.0, 0.99), 48000);
+        assert!(loud.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn gentle_avoids_punch_and_tames_presence() {
+        let rms = |v: &[f32]| (v.iter().map(|x| x*x).sum::<f32>() / v.len() as f32).sqrt();
+        let ratio = |hz: f32, amp: f32, mode: u8| {
+            let tone: Vec<_> = (0..48000).map(|i| amp * (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin()).collect();
+            rms(&render_level(mode, &tone, 48000)[16384..]) / rms(&tone)
+        };
+        let bass = ratio(65.0, 0.15, 1);
+        let edge = ratio(3450.0, 0.15, 1);
+        let hiss = ratio(14000.0, 0.0005, 1);
+        let punch = ratio(65.0, 0.15, 3);
+        eprintln!("gentle bass={bass:.3} edge={edge:.3} hiss={hiss:.3} medium bass={punch:.3}");
+        assert!((bass - 1.0).abs() < 0.015 && punch > bass * 1.08);
+        assert!((0.74..0.88).contains(&edge) && hiss < 0.7);
+        let mut wide: Vec<_> = (0..48000).flat_map(|i| { let x = 0.1 * (i as f32 * 0.1).sin(); [x,-x] }).collect();
+        let dry = rms(&wide);
+        Gentle::default().process(&mut wide, 48000.0);
+        assert!((rms(&wide) / dry - 1.0).abs() < 0.02);
+    }
+
+    /// Проверка выхода через настоящий микшер.
     #[test]
     fn upscale_levels_through_mixer() {
         let rate = 44100u32;

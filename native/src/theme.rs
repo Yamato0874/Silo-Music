@@ -243,7 +243,18 @@ fn parse_path(d: &str) -> Vec<(Vec<Pos2>, bool)> {
             _ => { i += 1; }
         }
     }
-    if pts.len() > 1 { out.push((pts, false)); } else if pts.len() == 1 { out.push((pts, false)); }
+    if !pts.is_empty() { out.push((pts, false)); }
+    // SVG viewboxes have uneven padding. Centre the painted strokes once, before caching.
+    let mut bounds = Rect::NOTHING;
+    for (points, _) in &out {
+        for &point in points { bounds.extend_with(point); }
+    }
+    if bounds.is_finite() {
+        let shift = Pos2::new(12.0, 12.0) - bounds.center();
+        for (points, _) in &mut out {
+            for p in points { *p += shift; }
+        }
+    }
     out
 }
 

@@ -51,6 +51,38 @@ use crate::taxonomy;
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct SeedArtist { pub name: String, #[serde(default)] pub tags: Vec<String> }
 
+pub fn artist_name(name: &str) -> &str {
+    let mut name = name.trim();
+    for suffix in [" - topic", "vevo"] {
+        if name.len() > suffix.len() && name.get(name.len() - suffix.len()..).is_some_and(|s| s.eq_ignore_ascii_case(suffix)) {
+            name = name[..name.len() - suffix.len()].trim_end();
+        }
+    }
+    name
+}
+
+pub fn artist_key(name: &str) -> String { artist_name(name).to_lowercase() }
+
+#[derive(Debug, Clone)]
+struct ArtistEvidence { name: String, positive: f64, negative: f64 }
+
+impl ArtistEvidence {
+    fn add(artists: &mut HashMap<String, Self>, name: &str, positive: f64, negative: f64) -> bool {
+        let name = artist_name(name);
+        if name.is_empty() { return false; }
+        let evidence = artists.entry(artist_key(name)).or_insert_with(|| Self {
+            name: name.into(),
+            positive: 0.0,
+            negative: 0.0,
+        });
+        evidence.positive += positive;
+        evidence.negative += negative;
+        true
+    }
+
+    fn balance(&self) -> f64 { self.positive - self.negative }
+}
+
 /// Событие прослушивания или оценки. reward 0..1: насколько трек «зашёл».
 #[derive(Debug, Clone)]
 pub struct Event { pub tags: Vec<String>, pub artist: String, pub reward: f64, pub weight: f64, pub age_secs: i64, pub quality: Option<f64> }
@@ -72,6 +104,9 @@ pub fn play_event(tags: Vec<String>, fraction: f64, age_secs: i64) -> Event {
 pub fn rating_event(tags: Vec<String>, value: i32, age_secs: i64) -> Event {
     if value > 0 { Event { tags, artist: String::new(), reward: 1.0, weight: 3.0, age_secs, quality: None } } else { Event { tags, artist: String::new(), reward: 0.0, weight: 1.0, age_secs, quality: None } }
 }
+pub fn download_event(tags: Vec<String>, age_secs: i64) -> Event {
+    Event { tags, artist: String::new(), reward: 0.9, weight: 0.65, age_secs, quality: None }
+}
 
 /// Модель вкуса: бета-распределение «понравится» для каждого жанра. Строится заново из журнала событий,
 /// поэтому всегда отражает то, что и как человек слушает. Старые события затухают, а скорость затухания зависит от активности.
@@ -90,7 +125,7 @@ pub struct Model {
     q_pref: f64,
     q_n: f64,
     /// оценка исполнителей: (успехи, неудачи) с затуханием
-    artists: HashMap<String, (f64, f64)>,
+    artists: HashMap<String, ArtistEvidence>,
     art_n: f64,
 }
 const S0: f64 = 3.0; // «вес» априорного ожидания
@@ -118,15 +153,14 @@ impl Model {
         let mut liked_n: HashMap<String, f64> = HashMap::new();
         let mut pairs: HashMap<(String, String), f64> = HashMap::new();
         let (mut sum_q, mut sum_w) = (0.0, 0.0);
-        let mut artists: HashMap<String, (f64, f64)> = HashMap::new();
+        let mut artists = HashMap::new();
         let mut art_n = 0.0;
         for (e, ex) in evs.iter().zip(&exps) {
-            let w = e.weight * 0.5f64.powf(e.age_secs as f64 / 86400.0 / half_life_days);
+            // Сохранённые лайки остаются значимыми и после серии недавних прослушиваний.
+            let decay = 0.5f64.powf(e.age_secs.max(0) as f64 / 86400.0 / half_life_days);
+            let w = e.weight * if e.weight >= 3.0 { 0.6 + 0.4 * decay } else { decay };
             if let Some(q) = e.quality { sum_q += w * e.reward * q; sum_w += w * e.reward; }
-            if !e.artist.is_empty() {
-                let x = artists.entry(e.artist.to_lowercase()).or_default();
-                x.0 += w * e.reward; x.1 += w * (1.0 - e.reward); art_n += w;
-            }
+            if ArtistEvidence::add(&mut artists, &e.artist, w * e.reward, w * (1.0 - e.reward)) { art_n += w; }
             // сигнал идёт по уровням: поддерживается сам жанр (1.0), его родитель (0.5), семейство (0.25), чтобы редкие поджанры не страдали от нехватки данных
             for (t, c) in ex { let x = ev.entry(t.clone()).or_default(); x.0 += c * w * e.reward; x.1 += c * w * (1.0 - e.reward); }
             if e.reward > 0.6 {
@@ -155,11 +189,29 @@ impl Model {
     pub fn artist_affinity(&self, artist: &str, tags: &[String]) -> f64 {
         let ids = taxonomy::get().resolve(tags);
         let prior = if ids.is_empty() { self.m0 } else { ids.iter().map(|t| self.mean(t)).sum::<f64>() / ids.len() as f64 };
-        let (a, b) = self.artists.get(&artist.to_lowercase()).copied().unwrap_or((0.0, 0.0));
+        let (a, b) = self.artists.get(&artist_key(artist)).map_or((0.0, 0.0), |x| (x.positive, x.negative));
         (prior * S0 + a) / (S0 + a + b)
     }
     /// Вес оценки исполнителя при подборе: растёт с данными, не больше 0,35.
     pub fn artist_weight(&self) -> f64 { 0.35 * self.art_n / (self.art_n + 5.0) }
+
+    /// Исполнители для адресного поиска, даже если у треков из истории нет жанровых тегов.
+    pub fn preferred_artists(&self, blocked: &HashSet<String>) -> Vec<String> {
+        let mut preferred: Vec<_> = self.artists.iter()
+            .filter(|(key, evidence)| evidence.balance() > 0.0 && !blocked.contains(*key))
+            .collect();
+        preferred.sort_by(|(ka, a), (kb, b)| b.balance().total_cmp(&a.balance()).then(ka.cmp(kb)));
+        preferred.into_iter().map(|(_, evidence)| evidence.name.clone()).collect()
+    }
+
+    pub fn knows_artist(&self, name: &str) -> bool {
+        let key = artist_key(name);
+        if key.is_empty() { return false; }
+        if self.artists.contains_key(&key) { return true; }
+        let latin = crate::db::transliterate(&key);
+        self.artists.keys().any(|known| known.is_ascii() != key.is_ascii()
+            && crate::db::transliterate(known) == latin)
+    }
 
     pub fn evidence(&self, t: &str) -> f64 { self.ev.get(t).map_or(0.0, |x| x.0 + x.1) + self.seed_credit(t).map_or(0.0, |c| c.0 / 2.0) }
 
@@ -172,10 +224,11 @@ impl Model {
 
     /// Любимые исполнители из знакомства: мягкий стартовый плюс исполнителю и его жанрам. Вытесняется реальной историей.
     pub fn with_seed_artists(mut self, list: &[SeedArtist]) -> Model {
-        for a in list.iter().filter(|a| !a.name.trim().is_empty()) {
-            let x = self.artists.entry(a.name.trim().to_lowercase()).or_default();
-            x.0 += 2.0; x.1 += 0.4; self.art_n += 1.0;
-            for id in taxonomy::get().resolve(&a.tags) { self.seed.insert(id); }
+        for a in list {
+            if ArtistEvidence::add(&mut self.artists, &a.name, 2.0, 0.4) {
+                self.art_n += 1.0;
+                for id in taxonomy::get().resolve(&a.tags) { self.seed.insert(id); }
+            }
         }
         self
     }
@@ -300,12 +353,16 @@ pub fn track_key(t: &Track) -> String {
         }
         out.to_lowercase()
     }
-    let artist: String = clean(&t.artist).replace(" - topic", "").replace("vevo", "").chars().filter(|c| c.is_alphanumeric()).collect();
-    let mut title = clean(&t.name);
+    let artist: String = clean(artist_name(&t.artist)).chars().filter(|c| c.is_alphanumeric()).collect();
+    let mut title = clean(&t.name).replace(['–', '—'], "-");
+    if let Some((song, credit)) = title.rsplit_once(" - ") {
+        let suffix: String = credit.chars().filter(|c| c.is_alphanumeric()).collect();
+        if !artist.is_empty() && suffix == artist { title = song.to_owned(); }
+    }
     // «Исполнитель - Название» в самом названии: убираем префикс с исполнителем
-    if let Some((a, rest)) = title.split_once(" - ") {
+    if let Some((a, rest)) = title.split_once(" - ").or_else(|| title.split_once(" — ")).or_else(|| title.split_once(" – ")) {
         let a: String = a.chars().filter(|c| c.is_alphanumeric()).collect();
-        if !a.is_empty() && (a == artist || artist.contains(&a) || a.contains(&artist)) { title = rest.to_string(); }
+        if !artist.is_empty() && !a.is_empty() && (a == artist || (!artist.is_empty() && (artist.contains(&a) || a.contains(&artist)))) { title = rest.to_string(); }
     }
     const NOISE: [&str; 14] = ["official", "video", "lyrics", "lyric", "audio", "hd", "hq", "4k", "remastered", "клип", "официальный", "музыкальное", "версия", "visualizer"];
     let words: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !NOISE.contains(w)).collect();
@@ -313,7 +370,7 @@ pub fn track_key(t: &Track) -> String {
 }
 
 /// Собрать плейлист по плану из найденных треков. Не берёт слышанное и треки, отправленные в бан (исполнителей и жанры не отсекает),
-/// не ставит одного исполнителя ближе чем через 4 трека и больше двух раз за подборку.
+/// разводит треки одного исполнителя, насколько позволяет подборка, и берёт не больше двух.
 pub fn compose(
     slots: &[Slot],
     pool: &HashMap<String, Vec<Track>>,
@@ -321,23 +378,48 @@ pub fn compose(
     played_keys: &HashSet<String>,
     rated: &HashMap<String, i32>,
 ) -> Vec<Track> {
+    compose_focused(slots, pool, played, played_keys, rated, None)
+}
+
+pub fn compose_focused(
+    slots: &[Slot],
+    pool: &HashMap<String, Vec<Track>>,
+    played: &HashSet<String>,
+    played_keys: &HashSet<String>,
+    rated: &HashMap<String, i32>,
+    focus: Option<&str>,
+) -> Vec<Track> {
+    let focus = focus.map(artist_key);
+    let mut ids = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut counts = HashMap::<String, usize>::new();
     let mut out: Vec<Track> = vec![];
+    let mut used_pools: HashMap<&str, usize> = HashMap::new();
     for slot in slots {
         let mut lists: Vec<(&String, &Vec<Track>)> = pool.iter().collect();
-        lists.sort_by(|a, b| (a.0 != &slot.tag).cmp(&(b.0 != &slot.tag)).then(a.0.cmp(b.0)));
-        let mut selected = None;
-        for (_, list) in lists { for t in list {
-            let key = track_key(t);
-            let artist = t.artist.trim().trim_end_matches(" - Topic").to_lowercase();
-            let bad = played.contains(&t.id)
-                || played_keys.contains(&key)
-                || rated.get(&t.id) == Some(&-2)
-                || out.iter().any(|x| x.id == t.id || track_key(x) == key)
-                || out.iter().filter(|x| x.artist.trim().trim_end_matches(" - Topic").to_lowercase() == artist).count() >= 2
-                || out.iter().rev().take(4).any(|x| x.artist.trim().trim_end_matches(" - Topic").to_lowercase() == artist);
-            if !bad { selected = Some(t.clone()); break; }
-        } if selected.is_some() { break; } }
-        if let Some(t) = selected { out.push(t); } else { break; }
+        lists.sort_by_key(|(tag, _)| (*tag != &slot.tag, used_pools.get(tag.as_str()).copied().unwrap_or(0), tag.as_str()));
+        let focus_slot = focus.as_ref().is_some_and(|key| slot.tag.strip_prefix("artist:") == Some(key.as_str()));
+        let selected = [if focus_slot { 1 } else { 4 }, 1].into_iter().find_map(|spacing| {
+            lists.iter().flat_map(|(tag, list)| list.iter().map(move |track| (tag.as_str(), track))).find(|(_, t)| {
+                let key = track_key(t);
+                let artist = artist_key(&t.artist);
+                let same_artist = |x: &Track| artist_key(&x.artist) == artist;
+                let bad = played.contains(&t.id)
+                    || played_keys.contains(&key)
+                    || rated.get(&t.id) == Some(&-2)
+                    || ids.contains(&t.id) || keys.contains(&key)
+                    || (!artist.is_empty() && (counts.get(&artist).copied().unwrap_or(0) >= if focus.as_ref() == Some(&artist) { 5 } else { 2 }
+                        || out.iter().rev().take(spacing).any(same_artist)));
+                !bad
+            })
+        });
+        if let Some((tag, track)) = selected {
+            ids.insert(&track.id);
+            keys.insert(track_key(track));
+            *counts.entry(artist_key(&track.artist)).or_default() += 1;
+            *used_pools.entry(tag).or_default() += 1;
+            out.push(track.clone());
+        } else { break; }
     }
     out
 }
@@ -489,6 +571,33 @@ mod tests {
         assert!(l.iter().take(30).any(|t| q(t).unwrap() < 0.4));
     }
     #[test]
+    fn wave_search_uses_untagged_plays_likes_and_favorites() {
+        let events = [
+            play_event(vec![], 1.0, 0).with_artist("ДДТ"),
+            play_event(vec![], 1.0, 0).with_artist("ддт - TOPIC"),
+            rating_event(vec![], 1, 0).with_artist("Кино - Topic"),
+            play_event(vec![], 0.02, 0).with_artist("Skipped"),
+            rating_event(vec![], 1, 0).with_artist("Blocked"),
+        ];
+        let model = Model::build(&events, Mode::Balanced, &[]).with_seed_artists(&[
+            SeedArtist { name: "Fugees".into(), tags: vec![] },
+        ]);
+        let blocked = HashSet::from(["blocked".into()]);
+        let artists = model.preferred_artists(&blocked);
+        assert_eq!(artists.iter().map(|name| artist_key(name)).collect::<Vec<_>>(), ["кино", "ддт", "fugees"]);
+        assert_eq!(model.artist_affinity("КИНО - TOPIC", &[]), model.artist_affinity("Кино", &[]));
+    }
+
+    #[test]
+    fn wave_search_without_history_keeps_genre_discovery() {
+        let model = Model::build(&[], Mode::Balanced, &[]);
+        assert!(model.preferred_artists(&HashSet::new()).is_empty());
+        assert!(plan(&model, 6, &mut Rng::new(1)).iter().all(|slot| {
+            slot.explore && !taxonomy::get().query_tags(&slot.tag).is_empty()
+        }));
+    }
+
+    #[test]
     fn dislike_nudges_artist_and_similar_music_but_never_bans() {
         let rock: Vec<Event> = (0..20).map(|i| play_event(tg("rock"), 1.0, i * DAY / 2).with_artist("Other")).collect();
         let base = Model::build(&rock, Mode::Balanced, &[]);
@@ -530,6 +639,22 @@ mod tests {
         let mean = (0..20000).map(|_| r.beta(2.0, 6.0)).sum::<f64>() / 20000.0;
         assert!((mean - 0.25).abs() < 0.01, "{mean}");
     }
+    #[test]
+    fn compose_fills_a_small_artist_pool_without_repeating_tracks() {
+        let pool = HashMap::from([("rock".into(), vec![tr("1", "A"), tr("2", "A"), tr("3", "B"), tr("4", "B")])]);
+        let slots = vec![Slot { tag: "rock".into(), explore: false }; 4];
+        let out = compose(&slots, &pool, &HashSet::new(), &HashSet::new(), &HashMap::new());
+        assert_eq!(out.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["1", "3", "2", "4"]);
+    }
+
+    #[test]
+    fn compose_does_not_group_unknown_artists() {
+        let pool = HashMap::from([("rock".into(), vec![tr("1", ""), tr("2", ""), tr("3", ""), tr("3", "")])]);
+        let slots = vec![Slot { tag: "rock".into(), explore: false }; 4];
+        let out = compose(&slots, &pool, &HashSet::new(), &HashSet::new(), &HashMap::new());
+        assert_eq!(out.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+    }
+
     #[test]
     fn compose_respects_artist_and_filters() {
         let mut pool = HashMap::new();

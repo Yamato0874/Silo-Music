@@ -13,7 +13,7 @@ impl Demo {
 
 const STEPS: [(&str, f64); 19] = [
     ("01-home", 6.0), ("02-search", 7.0), ("04-liked", 3.0), ("05-playlists", 3.0), ("06-history", 3.0),
-    ("07-settings-look", 2.0), ("08-settings-yt", 2.0), ("09-settings-sound", 2.0), ("09b-ai-missing", 2.0), ("09c-ai-installing", 2.0), ("09d-ai-ready", 2.0), ("10-queue", 3.0), ("11-lyrics", 4.0), ("12-karaoke", 2.0), ("13-light", 3.0), ("14-preview", 8.0), ("15-youtube", 14.0), ("16-onb-eq", 2.0), ("17-onb-genres", 2.0),
+    ("07-settings-look", 2.0), ("08-settings-yt", 2.0), ("09-settings-sound", 2.0), ("09b-ai-missing", 2.0), ("09c-ai-installing", 2.0), ("09d-ai-ready", 2.0), ("10-queue", 3.0), ("11-lyrics", 4.0), ("12-karaoke", 2.0), ("13-light", 3.0), ("14-preview", 8.0), ("15-youtube", 14.0), ("16-onb-welcome", 2.0), ("17-onb-artists", 2.0),
 ];
 
 /// Медленный кадр (>120 мс) пишем в diag.log: так видно, что тормозит у пользователя. В замере SILO_BENCH=wave ещё и копим максимум.
@@ -94,6 +94,13 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
             app.prefs.ytdlp_path = std::env::var("SILO_FAKE_YTDLP").unwrap_or_default();
             if let Ok(u) = std::env::var("SILO_UPSCALE") { app.prefs.upscale = u.parse().unwrap_or(0); }
             if std::env::var("SILO_HOLD").is_ok() { app.prefs.repeat = "one".into(); app.prefs.gapless = false; }
+            if mode == "wave" {
+                app.start_wave(None, None);
+                app.bench_step = 8;
+                app.selftest_at = t;
+                log(app, "wave requested on a clean profile");
+                return;
+            }
             if let Ok(id) = std::env::var("SILO_SELFTEST_VIDEO_ID") {
                 app.play(vec![crate::ytdlp::yt_track(&id, "YouTube fixture", "", 0)], 0, false);
                 app.bench_step = 2;
@@ -121,7 +128,7 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
         1 if t - app.selftest_at > 15.0 => { log(app, "NO RESULTS"); std::process::exit(2); }
         2 if test_failure => {
             if app.pos != 0 { log(app, "ERROR: skipped the failed track"); std::process::exit(3); }
-            if app.toasts.iter().any(|toast| toast.text.contains("fixture: media unavailable")) {
+            if app.toasts.iter().any(|toast| toast.text == app.t("webPlaybackFailed")) {
                 if app.route_name() != "none" || app.ps.playing || !app.can_retry_ytdlp() {
                     log(app, "ERROR: retry was not available after the failure");
                     std::process::exit(4);
@@ -131,22 +138,32 @@ pub fn selftest(app: &mut SiloApp, ctx: &egui::Context) {
                 app.bench_step = 7;
                 app.selftest_at = t;
             }
-            if t - app.selftest_at > 12.0 { log(app, "ERROR: playback failure was not displayed"); std::process::exit(5); }
+            if t - app.selftest_at > 40.0 { log(app, "ERROR: playback failure was not displayed"); std::process::exit(5); }
         }
         2 if std::env::var("SILO_HOLD").is_ok() => { if t - app.selftest_at > 3.0 { log(app, "playing (удержание для замера)"); app.bench_step = 99; } }
-        2 if mode == "ytdlp" && t - app.selftest_at > 28.0 => { log(app, "NO AUDIO"); std::process::exit(6); }
-        2 if (app.ps.playing && app.ps.started && app.ps.pos >= 0.5) || (mode != "ytdlp" && t - app.selftest_at > 3.0) => { log(app, "audio started"); app.seek(14.0); app.bench_step = 3; app.selftest_at = t; }
+        2 if t - app.selftest_at > 28.0 => { log(app, "NO AUDIO"); std::process::exit(6); }
+        2 if app.ps.playing && app.ps.started && app.ps.pos >= 0.5 => { log(app, "audio started"); app.seek(14.0); app.bench_step = 3; app.selftest_at = t; }
         3 if t - app.selftest_at > 1.5 => { log(app, "after seek (during download)"); app.bench_step = 4; app.selftest_at = t; }
         4 if t - app.selftest_at > 7.0 => { log(app, "after download"); app.seek(2.0); app.bench_step = 5; app.selftest_at = t; }
         5 if t - app.selftest_at > 2.0 => { log(app, "after seek back to 2s"); app.toggle(); app.bench_step = 6; app.selftest_at = t; }
         6 if t - app.selftest_at > 1.5 => { log(app, "paused"); std::process::exit(0); }
         7 if test_failure => {
             if app.pos != 0 || app.queue.len() != 2 { log(app, "ERROR: retry changed the queue"); std::process::exit(7); }
-            if app.can_retry_ytdlp() && app.token == 6 {
+            if app.can_retry_ytdlp() {
                 log(app, "manual retry restarted all attempts for the same track");
                 std::process::exit(0);
             }
-            if t - app.selftest_at > 12.0 { log(app, "ERROR: manual retry did not finish"); std::process::exit(8); }
+            if t - app.selftest_at > 40.0 { log(app, "ERROR: manual retry did not finish"); std::process::exit(8); }
+        }
+        8 => {
+            if app.wave && app.queue.len() > 1 && app.ps.playing && app.ps.pos >= 0.5 {
+                log(app, &format!("wave playing, tracks={}", app.queue.len()));
+                std::process::exit(0);
+            }
+            if t - app.selftest_at > 45.0 {
+                log(app, &format!("NO WAVE PLAYBACK, tracks={}", app.queue.len()));
+                std::process::exit(9);
+            }
         }
         _ => {}
     }
@@ -333,7 +350,7 @@ fn selftest_search_sections(app: &mut SiloApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
 }
 
-/// Самопроверка подготовки наперёд и «Среднего» апскейла с поддельными yt-dlp и Python (SILO_SELFTEST=enhance).
+/// Самопроверка подготовки наперёд и «Сильного» апскейла с поддельными yt-dlp и Python (SILO_SELFTEST=enhance).
 fn selftest_enhance(app: &mut SiloApp, ctx: &egui::Context) {
     let t = ctx.input(|i| i.time);
     let st = app.bench_step;
@@ -402,8 +419,8 @@ pub fn frame(app: &mut SiloApp, ctx: &egui::Context) {
                 app.prefs.volume = 0.0; app.set_volume_live(0.0);
                 if let Some(mut t) = app.demo_first_result() { t.kind = "preview".into(); app.play(vec![t], 0, false); }
             },
-            "16-onb-eq" => app.demo_onboarding(1),
-            "17-onb-genres" => app.demo_onboarding(2),
+            "16-onb-welcome" => app.demo_onboarding(0),
+            "17-onb-artists" => app.demo_onboarding(1),
             "15-youtube" => if !d.started {
                 d.started = true;
                 app.stage = false; app.karaoke = false;

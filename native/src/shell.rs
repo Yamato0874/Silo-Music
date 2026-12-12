@@ -119,10 +119,9 @@ impl eframe::App for SiloApp {
                         egui::Frame::new().fill(pal.acc_soft()).stroke(Stroke::new(1.0, mix(pal.line, pal.acc, 0.5))).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).outer_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 0 }).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                paint_icon(ui.painter(), r, "alert", pal.acc, false);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if btn_sm(ui, &pal, V::Solid, None, self.t("settings"), false).clicked() { go = true; }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| { let (busy, msg) = crate::ytdlp::download_state(); let text = if busy { self.t("ytDlpDownloading").to_string() } else if msg.starts_with("не удалось") { format!("{msg}. {}", self.t("ytDlpBanner")) } else { self.t("ytDlpBanner").to_string() }; ui.add(egui::Label::new(RichText::new(text).color(pal.fg).size(12.5)).wrap()); });
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| { let (busy, msg) = crate::ytdlp::download_state(); let text = if busy { self.t("ytDlpDownloading").to_string() } else if msg.starts_with("не удалось") { format!("{msg}. {}", self.t("ytDlpBanner")) } else { self.t("ytDlpBanner").to_string() }; paired_label(ui, r, "alert", pal.acc, RichText::new(text).color(pal.fg).size(12.5)); });
                                 });
                             });
                         });
@@ -173,12 +172,12 @@ impl SiloApp {
         if drag.double_clicked() { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed)); }
         if !self.mini {
             let now = self.cur().map(|c| format!("{} · {}", c.name, c.artist)).unwrap_or_default();
-            paint_icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(12.0, 10.0), Vec2::splat(15.0)), "echo", pal.acc, false);
-            ui.painter().text(r.min + Vec2::new(34.0, r.height() / 2.0), Align2::LEFT_CENTER, "Silo", bold(13.0), pal.fg);
-            if !now.is_empty() { paint_trunc(ui, r.min + Vec2::new(72.0, r.height() / 2.0 - 8.0), &now, FontId::proportional(12.5), pal.mut_, (r.width() - 365.0).max(50.0), Align2::LEFT_TOP); }
+            paint_icon(ui.painter(), Rect::from_center_size(r.left_center() + Vec2::new(19.5, 0.0), Vec2::splat(15.0)), "echo", pal.acc, false);
+            row_text(ui.painter(), r.min + Vec2::new(34.0, r.height() / 2.0), Align2::LEFT_CENTER, "Silo", bold(13.0), pal.fg);
+            if !now.is_empty() { paint_trunc(ui, r.min + Vec2::new(72.0, r.height() / 2.0), &now, FontId::proportional(12.5), pal.mut_, (r.width() - 365.0).max(50.0), Align2::LEFT_CENTER); }
         }
         let bw = if self.mini { 34.0 } else { 46.0 };
-        // статус нейросети «Средний»: что сейчас делается
+        // статус нейросети «Сильный»: что сейчас делается
         if !self.mini {
             use crate::enhance::Install;
             let (q, run, _, paused) = self.enh.queue_info();
@@ -249,9 +248,10 @@ impl SiloApp {
     fn nav(&mut self, ui: &mut Ui, narrow: bool) {
         let pal = self.pal;
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            paint_icon(ui.painter(), r, "echo", pal.acc, false);
-            if !narrow { ui.label(RichText::new("Silo").font(bold(19.0)).color(pal.fg)); ui.label(RichText::new(concat!("native ", env!("CARGO_PKG_VERSION"))).size(11.0).color(pal.mut_)); }
+            let width = if narrow { ui.available_width() } else { 26.0 };
+            let (r, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+            if narrow { paint_icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(26.0)), "echo", pal.acc, false); }
+            else { paired_label(ui, r, "echo", pal.acc, RichText::new("Silo").font(bold(19.0)).color(pal.fg)); ui.label(RichText::new(concat!("native ", env!("CARGO_PKG_VERSION"))).size(11.0).color(pal.mut_)); }
         });
         ui.add_space(14.0);
         let row_height = if ui.available_height() >= 570.0 { 38.0 } else { 36.0 };
@@ -349,7 +349,9 @@ impl SiloApp {
 
     fn place_embed(&mut self, main: Rect) {
         if self.route == Route::Embed && self.prefs.show_video && self.prefs.clips_visible(self.game_view.hides_window()) {
-            self.show_embed_video([main.right() - 396.0, main.bottom() - 230.0, 380.0, 214.0]);
+            let width = (main.width() - 32.0).clamp(200.0, 480.0);
+            let height = (width * 9.0 / 16.0).max(200.0);
+            self.show_embed_video([main.right() - width - 16.0, main.bottom() - height - 16.0, width, height]);
         } else {
             self.hide_embed_video();
         }
@@ -464,7 +466,7 @@ impl SiloApp {
             return;
         }
         if loading || retrying {
-            ui.painter().text(Pos2::new(cx, center.top() + 60.0), Align2::CENTER_CENTER,
+            row_text(ui.painter(), Pos2::new(cx, center.top() + 60.0), Align2::CENTER_CENTER,
                 self.t(if retrying { "ytDlpRetrying" } else { "playbackLoading" }), FontId::proportional(12.0), pal.mut_);
             return;
         }
@@ -490,8 +492,8 @@ impl SiloApp {
         }
         let f = if dur > 0.0 { (shown / dur) as f32 } else { 0.0 };
         paint_track(ui, &pal, bar, f, resp.hovered() || resp.dragged(), resp.id);
-        ui.painter().text(Pos2::new(center.left() + tw - 8.0, by), Align2::RIGHT_CENTER, fmt_time(shown), FontId::proportional(12.0), pal.mut_);
-        ui.painter().text(Pos2::new(center.right() - tw + 8.0, by), Align2::LEFT_CENTER, fmt_time(dur), FontId::proportional(12.0), pal.mut_);
+        row_text(ui.painter(), Pos2::new(center.left() + tw - 8.0, by), Align2::RIGHT_CENTER, fmt_time(shown), FontId::proportional(12.0), pal.mut_);
+        row_text(ui.painter(), Pos2::new(center.right() - tw + 8.0, by), Align2::LEFT_CENTER, fmt_time(dur), FontId::proportional(12.0), pal.mut_);
         // всё окно перерисовывается целиком: 4 кадра в секунду для полосы прогресса хватает (было 25, это четверть ядра)
         if ps.playing { repaint(ui.ctx(), 250); }
     }
@@ -675,7 +677,7 @@ impl SiloApp {
                 has_video = true;
             } else {
                 let st = v.status();
-                ui.painter().text(rect.center() + Vec2::new(0.0, 140.0), Align2::CENTER_CENTER, if st == "…" { "Загружаю клип…".to_string() } else { st }, FontId::proportional(13.0), Color32::from_gray(150));
+                row_text(ui.painter(), rect.center() + Vec2::new(0.0, 140.0), Align2::CENTER_CENTER, if st == "…" { "Загружаю клип…".to_string() } else { st }, FontId::proportional(13.0), Color32::from_gray(150));
             }
         }
         if !has_video {
@@ -776,8 +778,7 @@ impl SiloApp {
                     ui.horizontal(|ui| {
                         let (ic, col) = match t.kind { ToastKind::Ok => ("check", pal.ok()), ToastKind::Error => ("alert", pal.danger()), ToastKind::Info => ("info", pal.acc) };
                         let (rr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        paint_icon(ui.painter(), rr, ic, col, false);
-                        ui.add(egui::Label::new(RichText::new(&t.text).color(pal.fg)).wrap());
+                        paired_label(ui, rr, ic, col, RichText::new(&t.text).color(pal.fg));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_btn(ui, &pal, "close", 22.0, false, "").clicked() { close = Some(t.id); }
                             if let Some((label, _)) = &t.action { if btn_sm(ui, &pal, V::Ghost, None, label, true).clicked() { run = Some(k); } }

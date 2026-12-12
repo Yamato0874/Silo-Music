@@ -14,6 +14,84 @@ fn download_search_text(text: &str) -> String {
     }).collect()
 }
 
+pub fn alternate_keyboard_layout(text: &str) -> Option<String> {
+    let english = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./";
+    let russian = "ёйцукенгшщзхъфывапролджэячсмитьбю.";
+    let value = text.to_lowercase();
+    let to_russian = value.chars().any(|c| c.is_ascii_alphabetic());
+    let to_english = value.chars().any(|c| ('а'..='я').contains(&c) || c == 'ё');
+    if to_russian == to_english { return None; }
+    let (from, to) = if to_russian { (english, russian) } else { (russian, english) };
+    Some(value.chars().map(|c| from.chars().position(|x| x == c).and_then(|i| to.chars().nth(i)).unwrap_or(c)).collect())
+}
+
+pub fn transliterate(text: &str) -> String {
+    let mut result = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        result.push_str(match c {
+            'а'=>"a", 'б'=>"b", 'в'=>"v", 'г'=>"g", 'д'=>"d", 'е'|'ё'=>"e", 'ж'=>"zh",
+            'з'=>"z", 'и'=>"i", 'й'=>"y", 'к'=>"k", 'л'=>"l", 'м'=>"m", 'н'=>"n",
+            'о'=>"o", 'п'=>"p", 'р'=>"r", 'с'=>"s", 'т'=>"t", 'у'=>"u", 'ф'=>"f",
+            'х'=>"kh", 'ц'=>"ts", 'ч'=>"ch", 'ш'=>"sh", 'щ'=>"shch", 'ы'=>"y",
+            'э'=>"e", 'ю'=>"yu", 'я'=>"ya", 'ъ'|'ь'=>"",
+            _ => { result.push(c); continue; }
+        });
+    }
+    result
+}
+
+fn search_word_matches(query: &str, word: &str) -> bool {
+    if word.contains(query) { return true; }
+    let a: Vec<char> = query.chars().collect();
+    let b: Vec<char> = word.chars().collect();
+    // Bounded Damerau distance for longer words. Keep short names precise.
+    if a.len() >= 7 && a.len().max(b.len()) <= 64 && a.len().abs_diff(b.len()) <= 2 {
+        let mut older = [0usize; 65];
+        let mut prev = std::array::from_fn::<_, 65, _>(|i| i);
+        for (i, &x) in a.iter().enumerate() {
+            let mut row = [0usize; 65];
+            row[0] = i + 1;
+            for (j, &y) in b.iter().enumerate() {
+                row[j+1] = (prev[j+1]+1).min(row[j]+1).min(prev[j]+usize::from(x != y));
+                if i > 0 && j > 0 && x == b[j-1] && y == a[i-1] {
+                    row[j+1] = row[j+1].min(older[j-1]+1);
+                }
+            }
+            if row[..=b.len()].iter().all(|d| *d > 2) { return false; }
+            older = prev;
+            prev = row;
+        }
+        return prev[b.len()] <= 2;
+    }
+    if a.len() < 4 || a.len().abs_diff(b.len()) > 1 { return false; }
+    // Одна вставка, удаление, замена или перестановка соседних букв.
+    let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) else { return true };
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => a[i..] == b[i + 1..],
+        std::cmp::Ordering::Greater => a[i + 1..] == b[i..],
+        std::cmp::Ordering::Equal => a[i + 1..] == b[i + 1..] ||
+            (i + 1 < a.len() && a[i] == b[i + 1] && a[i + 1] == b[i] && a[i + 2..] == b[i + 2..]),
+    }
+}
+
+pub fn search_text_matches(query: &str, text: &str) -> bool {
+    let text = download_search_text(text);
+    let check = |value: &str, text: &str| {
+        let value = download_search_text(value);
+        let words: Vec<_> = value.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if words.is_empty() { return false; }
+        let joined = words.concat();
+        if joined.chars().count() >= 4 && text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(&joined) { return true; }
+        words.iter().all(|query| text.split(|c: char| !c.is_alphanumeric()).any(|word| search_word_matches(query, word)))
+    };
+    if check(query, &text) || alternate_keyboard_layout(query).is_some_and(|q| check(&q, &text)) { return true; }
+    let russian = |s: &str| s.chars().any(|c| ('а'..='я').contains(&c) || c == 'ё');
+    let lower = query.to_lowercase();
+    ((russian(&lower) && text.contains(|c: char| c.is_ascii_alphabetic())) ||
+        (russian(&text) && lower.contains(|c: char| c.is_ascii_alphabetic()))) &&
+        check(&transliterate(&lower), &transliterate(&text))
+}
+
 pub struct Db {
     pub conn: Connection,
 }
@@ -268,15 +346,13 @@ impl Db {
 
     pub fn search_downloads(&self, q: &str) -> Result<Vec<Track>> {
         let query = download_search_text(q);
-        let words: Vec<_> = query.split_whitespace().collect();
         Ok(self
             .list_downloads()?
             .into_iter()
             .map(|(t, _)| t)
             .filter(|t| {
-                if words.is_empty() { return q.trim().is_empty(); }
-                let text = download_search_text(&format!("{} {} {}", t.name, t.artist, t.album));
-                words.iter().all(|word| text.contains(word))
+                if query.trim().is_empty() { return q.trim().is_empty(); }
+                search_text_matches(q, &format!("{} {} {}", t.name, t.artist, t.album))
             })
             .collect())
     }

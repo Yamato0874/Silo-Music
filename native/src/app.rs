@@ -58,14 +58,14 @@ pub struct Prefs {
     pub tray: bool,
     /// режим YouTube уже переведён на yt-dlp по умолчанию (однократно)
     pub yt_default_v2: bool,
-    /// апскейл звука: 0 нет, 1 слабый, 2 средний, 3 сильный
+    /// апскейл звука: 0 выключено, 1 мягкий, 2 Apollo, 3 средний. Номера хранятся в профиле.
     pub upscale: u8,
 }
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             shuffle: false, repeat: "off".into(), autoplay: true, crossfade: 0.0, gapless: true, normalize: false, eq_on: false, eq: vec![0.0; 10],
-            quality: "normal".into(), theme: "amber".into(), lang: "ru".into(), volume: 0.8, onboarded: false, diversity: "balanced".into(), tastes: vec![], artists: vec![],
+            quality: "high".into(), theme: "amber".into(), lang: "ru".into(), volume: 0.8, onboarded: false, diversity: "balanced".into(), tastes: vec![], artists: vec![],
             show_video: false, lang_strict: true, rate: 1.0, notify: true, autostart: false, eq_auto: false,
             yt_mode: "ytdlp".into(), ytdlp_path: String::new(), ytdlp_browser: None, clips_enabled: true, game: Default::default(), show_errors: false, tray: true, yt_default_v2: true, upscale: 0,
         }
@@ -149,9 +149,11 @@ pub struct SiloApp {
     pub order: Vec<usize>,
     pub pos: isize,
     pub wave: bool,
+    pub wave_new_artists: usize,
     wave_seed: Option<Vec<String>>,
     wave_artists: Option<Vec<SeedArtist>>,
     wave_busy: bool,
+    wave_next: Option<isize>,
     wave_retry: f64,
     pub wave_starting: bool,
     queue_generation: u64,
@@ -204,7 +206,7 @@ pub struct SiloApp {
     fresh_previews: std::collections::HashSet<String>,
     /// звук на диске: следующие 2 трека скачиваются заранее, улучшенные версии лежат рядом
     pub cache: crate::cache::Cache,
-    /// «Средний» апскейл (нейросеть Apollo): установка, очередь, статус
+    /// Apollo апскейл (нейросеть Apollo): установка, очередь, статус
     pub enh: crate::enhance::Enhancer,
     prefetch_at: f64,
     trim_at: f64,
@@ -223,7 +225,6 @@ pub struct SiloApp {
     yt_retry: HashMap<String, u8>,
     yt_retry_at: Option<(String, f64)>,
     yt_failed: Option<u64>,
-    yt_signin: HashSet<String>,
     download_paths: HashMap<String, String>,
     pub download_progress: Option<(usize, usize)>,
     yt_alt: HashMap<String, u8>,
@@ -251,13 +252,13 @@ impl SiloApp {
             .map(|(id, path)| (be::track_identity(&id).to_owned(), path)).collect();
         let mut app = SiloApp {
             network: crate::network::Network::default(),
-            download_paths, download_progress: None, yt_signin: HashSet::new(),
+            download_paths, download_progress: None,
             cache, enh, prefetch_at: 0.0, trim_at: 0.0, preload_gen: 0, preloaded_enh: false, cur_enhanced: false, last_src: String::new(), last_fx_up: 0, yt_err_toast_at: -1000.0, force_embed: HashSet::new(), yt_retry: HashMap::new(), yt_retry_at: None, yt_failed: None, yt_alt: HashMap::new(),
             imgs: Images::new(rt.clone()),
             ctx, rt, be, eng, ev_rx, tx, rx, data_dir, pal,
             prefs_saved: serde_json::to_string(&prefs).unwrap_or_default(), prefs, loaded: true,
             tab: Tab::Home, artist: String::new(), queue: vec![], order: vec![], pos: -1,
-            wave: false, wave_seed: None, wave_artists: None, wave_busy: false, wave_retry: 0.0, wave_starting: false, queue_generation: 0,
+            wave: false, wave_new_artists: 0, wave_seed: None, wave_artists: None, wave_busy: false, wave_next: None, wave_retry: 0.0, wave_starting: false, queue_generation: 0,
             ratings: HashMap::new(), playlists: vec![], blocked: vec![],
             show_q: false, show_l: false, mini: false, viz: false, stage: false, karaoke: false, game_view: crate::game_mode::GameView::initial(), island: Default::default(),
             toasts: vec![], toast_id: 0, asks: vec![], pages: Pages::default(),
@@ -335,9 +336,32 @@ impl SiloApp {
         self.spawn(async move { be::list_playlists(&b) }, |a, r| { if let Ok(v) = r { a.playlists = v; } });
     }
     pub fn set_blocked(&mut self, name: &str, on: bool) {
-        self.blocked.retain(|x| !x.eq_ignore_ascii_case(name));
+        let key = silo_core::echo::artist_key(name);
+        self.blocked.retain(|x| silo_core::echo::artist_key(x) != key);
         if on { self.blocked.push(name.to_string()); }
         let _ = be::set_setting(&self.be, "blocked_artists".into(), serde_json::to_string(&self.blocked).unwrap_or_default());
+        if on && self.wave {
+            self.remove_wave_matches(|t| silo_core::echo::artist_key(&t.artist) == key);
+        }
+    }
+
+    fn remove_wave_matches(&mut self, matches: impl Fn(&Track) -> bool) {
+        let start = (self.pos + 1).max(0) as usize;
+        let mut i = 0;
+        self.order.retain(|&index| {
+            let keep = i < start || self.queue.get(index).is_none_or(|t| !matches(t));
+            i += 1;
+            keep
+        });
+        if self.eng.cancel_preload() { self.preloaded = None; }
+        self.session_dirty = true;
+        self.wave_retry = 0.0;
+        if self.cur().is_some_and(matches) {
+            self.eng.stop();
+            self.close_embed();
+            self.route = Route::None;
+            self.skip(1);
+        }
     }
 
     pub fn cur(&self) -> Option<&Track> {
@@ -365,17 +389,17 @@ impl SiloApp {
         if list.is_empty() { return; }
         self.queue_generation += 1;
         self.wave_busy = false;
+        self.wave_next = None;
         self.wave_retry = 0.0;
         self.pages.search_owns_queue = false;
         self.pending_start = None;
         self.yt_retry_at = None;
         self.yt_retry.clear();
-        self.yt_signin.clear();
         self.yt_alt.clear();
-        if !keep_wave { self.wave = false; }
+        if !keep_wave { self.wave = false; self.wave_seed = None; self.wave_artists = None; }
         let n = list.len();
         self.queue = list;
-        if self.prefs.shuffle { self.order = Self::shuffled(n, Some(i)); self.pos = 0; } else { self.order = (0..n).collect(); self.pos = i as isize; }
+        if self.prefs.shuffle && !keep_wave { self.order = Self::shuffled(n, Some(i)); self.pos = 0; } else { self.order = (0..n).collect(); self.pos = i as isize; }
         self.cur_key.clear(); // тот же трек ещё раз — начать заново
         self.session_dirty = true;
     }
@@ -409,7 +433,7 @@ impl SiloApp {
         } else {
             PState::default()
         };
-        if matches!(self.route, Route::Engine | Route::Embed) && ps.dur > 0.0 && ps.pos / ps.dur < 0.8 {
+        if d > 0 && matches!(self.route, Route::Engine | Route::Embed) && ps.dur > 0.0 && ps.pos > 0.0 && !ps.buffering {
             self.record(ps.pos / ps.dur);
         }
         if d < 0 {
@@ -445,6 +469,21 @@ impl SiloApp {
             self.extend_wave(Some(at));
         }
     }
+
+    fn playback_failed(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        diag(&message);
+        self.route = Route::None;
+        if self.wave {
+            let next = self.pos + 1;
+            if next < self.order.len() as isize {
+                self.select_queue_position(next);
+                return;
+            }
+            self.extend_wave(Some(next));
+        }
+        self.toast(message, ToastKind::Error);
+    }
     fn awaiting_playback(&self) -> bool {
         self.route == Route::Waiting || (self.route == Route::None && self.yt_retry_at.is_some())
     }
@@ -469,6 +508,21 @@ impl SiloApp {
     }
     pub fn can_retry_ytdlp(&self) -> bool {
         self.yt_failed == Some(self.token) && self.route == Route::None && !self.cur_key.is_empty()
+    }
+    pub fn browser_changed(&mut self) {
+        self.force_embed.clear();
+        self.yt_alt.clear();
+        self.yt_retry.clear();
+        self.yt_retry_at = None;
+        if self.prefs.yt_mode == "ytdlp" && self.cur().is_some_and(|t| t.source == "youtube")
+            && (self.route == Route::Embed || self.route == Route::None) {
+            self.pending_start = self.cur().map(|t| TrackStart {
+                id: t.id.clone(), position: self.ps.pos,
+                playing: self.ps.playing || self.can_retry_ytdlp() || self.pending_start.as_ref().is_some_and(|p| p.playing),
+            });
+            self.cur_key.clear();
+            self.ctx.request_repaint();
+        }
     }
     pub fn retry_failed_ytdlp(&mut self) -> bool {
         if !self.can_retry_ytdlp() { return false; }
@@ -524,9 +578,14 @@ impl SiloApp {
             if let Err(e) = r { a.err(e); return; }
             if v != 0 { a.ratings.insert(t.id.clone(), v); } else { a.ratings.remove(&t.id); }
             a.pages.dirty_ratings = true;
+            if a.wave && v < 0 {
+                let key = silo_core::echo::track_key(&t);
+                a.remove_wave_matches(|other| be::track_identity(&other.id) == be::track_identity(&t.id)
+                    || silo_core::echo::track_key(other) == key);
+            }
             if v == -2 {
                 // забаненный трек сразу перестаёт играть и уходит из очереди
-                if a.cur().is_some_and(|c| c.id == t.id) { a.skip(1); }
+                if !a.wave && a.cur().is_some_and(|c| c.id == t.id) { a.skip(1); }
                 let p = a.pos.max(0) as usize;
                 let q = a.queue.clone();
                 let mut k = 0;
@@ -560,18 +619,38 @@ impl SiloApp {
         (Some(quality_format(&self.prefs.quality)), Some(s.tags), s.lang, Some(diversity.to_string()), Some(s.artists), Some(self.prefs.lang_strict))
     }
     /// Подборка «Эхо» (как echoMixFull в React).
-    pub fn echo_fut(&self, tastes: &[String], artists: &[SeedArtist], diversity: &str) -> impl std::future::Future<Output = Result<be::EchoOut, String>> + Send + 'static {
+    pub fn echo_fut(&self, tastes: &[String], artists: &[SeedArtist], diversity: &str, exclude_queue: bool) -> impl std::future::Future<Output = Result<be::EchoOut, String>> + Send + 'static {
+        self.wave_request(tastes, artists, diversity, exclude_queue, None)
+    }
+
+    fn wave_request(&self, tastes: &[String], artists: &[SeedArtist], diversity: &str, exclude_queue: bool, focus: Option<String>) -> impl std::future::Future<Output = Result<be::EchoOut, String>> + Send + 'static {
         let (af, tags, lang, div, arts, strict) = self.echo_args(tastes, artists, diversity);
         let b = self.be.clone();
-        async move { be::echo_mix(&b, 0, af, tags, lang, div, arts, strict).await }
+        let excluded = if exclude_queue { self.queue.iter().map(silo_core::echo::track_key).collect() } else { HashSet::new() };
+        async move {
+            if focus.is_some() {
+                be::echo_mix_focused(&b, excluded, af, tags, lang, div, arts, strict, focus).await
+            } else {
+                be::echo_mix(&b, excluded, af, tags, lang, div, arts, strict).await
+            }
+        }
     }
+    pub fn choose_wave_mode(&mut self, mode: &str) {
+        if self.prefs.diversity == mode || self.wave_starting { return; }
+        self.prefs.diversity = mode.into();
+        if self.wave {
+            self.start_wave(self.wave_seed.clone(), self.wave_artists.clone());
+        }
+    }
+
     pub fn start_wave(&mut self, seed: Option<Vec<String>>, artists: Option<Vec<SeedArtist>>) {
         if self.wave_starting { return; }
         let generation = self.queue_generation;
         let tastes = seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
         let arts = artists.clone().unwrap_or_else(|| if seed.is_some() { vec![] } else { self.prefs.artists.clone() });
         self.wave_starting = true;
-        let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
+        let focus = artists.as_deref().and_then(|list| match list { [a] => Some(a.name.clone()), _ => None });
+        let f = self.wave_request(&tastes, &arts, &self.prefs.diversity, false, focus);
         let t0 = std::time::Instant::now();
         self.spawn(f, move |a, r| {
             a.wave_starting = false;
@@ -581,11 +660,14 @@ impl SiloApp {
                 Ok(o) if !o.tracks.is_empty() => {
                     a.wave_seed = seed;
                     a.wave_artists = artists;
+                    a.wave_new_artists = o.new_artists;
                     a.wave = true;
                     a.play(o.tracks, 0, true);
                 }
-                Ok(_) => a.err(a.t("echoEmpty")),
-                Err(e) => a.err(e),
+                result => {
+                    if let Err(error) = result { diag(&error); }
+                    a.toast(a.t("echoEmpty"), ToastKind::Error);
+                }
             }
         });
     }
@@ -595,15 +677,19 @@ impl SiloApp {
     }
     /// Подгрузить следующую порцию «Эхо» в конец очереди; then_pos — сразу перейти на первый новый трек.
     fn extend_wave(&mut self, then_pos: Option<isize>) {
-        if self.wave_busy || self.wave_starting || self.wave_retry.is_infinite() { return; }
+        if self.wave_starting { return; }
+        if then_pos.is_some() { self.wave_next = then_pos; }
+        if self.wave_busy { return; }
         self.wave_busy = true;
         let generation = self.queue_generation;
         let tastes = self.wave_seed.clone().unwrap_or_else(|| self.prefs.tastes.clone());
         let arts = self.wave_artists.clone().unwrap_or_else(|| if self.wave_seed.is_some() { vec![] } else { self.prefs.artists.clone() });
-        let f = self.echo_fut(&tastes, &arts, &self.prefs.diversity.clone());
+        let focus = self.wave_artists.as_deref().and_then(|list| match list { [a] => Some(a.name.clone()), _ => None });
+        let f = self.wave_request(&tastes, &arts, &self.prefs.diversity, true, focus);
         self.spawn(f, move |a, r| {
             if a.queue_generation != generation { return; }
             a.wave_busy = false;
+            let then_pos = a.wave_next.take().filter(|_| a.pos + 1 == a.order.len() as isize);
             if a.wave_starting { return; }
             match r {
                 Ok(o) => {
@@ -615,15 +701,24 @@ impl SiloApp {
                         keys.insert(silo_core::echo::track_key(x));
                         true
                     }).collect();
-                    if more.is_empty() { a.wave_retry = f64::INFINITY; return; }
+                    if more.is_empty() {
+                        a.wave_retry = a.ctx.input(|i| i.time) + 60.0;
+                        if then_pos.is_some() { a.toast(a.t("echoEmpty"), ToastKind::Error); }
+                        return;
+                    }
+                    a.wave_new_artists = o.new_artists;
                     let base = a.queue.len();
                     let n = more.len();
                     a.queue.extend(more);
                     a.order.extend(base..base + n);
-                    if let Some(p) = then_pos { a.pos = p; a.cur_key.clear(); }
+                    if then_pos.is_some() { a.select_queue_position(a.pos + 1); }
                     a.session_dirty = true;
                 }
-                Err(e) => { a.err(e); a.wave_retry = f64::INFINITY; }
+                Err(e) => {
+                    diag(&e);
+                    a.wave_retry = a.ctx.input(|i| i.time) + 30.0;
+                    if then_pos.is_some() { a.toast(a.t("echoEmpty"), ToastKind::Error); }
+                }
             }
         });
     }
@@ -639,7 +734,7 @@ impl SiloApp {
             Act::AddQueue(t) => { self.enqueue(t, false); self.toast(self.t("addedQueue"), ToastKind::Ok); }
             Act::Radio(t) => self.radio(&t),
             Act::Rate(t, v) => self.rate(t, v),
-            Act::Artist(n) => { self.artist = n; self.tab = Tab::Artist; self.pages.artist_for.clear(); }
+            Act::Artist(n) => { self.pages.artist_from_search = self.tab == Tab::Search; self.artist = n; self.tab = Tab::Artist; self.pages.artist_for.clear(); }
             Act::Info(t) => self.asks.push(Ask::Info(t)),
             Act::Copy(s, msg) => { self.ctx.copy_text(s); self.toast(msg, ToastKind::Ok); }
             Act::Download(t) => self.start_downloads(vec![t]),
@@ -672,8 +767,8 @@ impl SiloApp {
         let p = &self.prefs;
         let mut eq = [0f32; 10];
         for (i, v) in p.eq.iter().take(10).enumerate() { eq[i] = *v; }
-        // «Средний»: если трек уже улучшен нейросетью, лёгкий эксайтер не нужен; пока не готов, играет «Слабый» вариант
-        let up = match p.upscale { 0 => 0, 2 => if self.cur_enhanced { 0 } else { 1 }, _ => 1 };
+        // Do not process the same file twice when Apollo has already restored it.
+        let up = match p.upscale { 0 => 0, 2 if self.cur_enhanced => 0, 3 => 3, _ => 1 };
         self.last_fx_up = up;
         self.eng.set_fx(Fx { eq_on: p.eq_on, eq, normalize: p.normalize, upscale: up });
         self.eng.set_crossfade(p.crossfade, p.gapless);
@@ -840,8 +935,8 @@ impl SiloApp {
             crate::ytdlp::start_pot(&self.rt);
         }
         // yt-dlp не найден: один раз скачиваем официальный и сверяем контрольную сумму
-        if self.prefs.yt_mode == "ytdlp" && !crate::ytdlp::download_attempted() && self.ytdlp_exe().is_none() { crate::ytdlp::start_download(&self.rt); }
-        // «Средний» нельзя держать включённым без установленной нейросети
+        if !crate::ytdlp::download_attempted() && crate::ytdlp::find(&self.prefs.ytdlp_path).is_none() { crate::ytdlp::start_download(&self.rt); }
+        // Apollo нельзя держать включённым без установленной нейросети
         if self.prefs.upscale == 2 && matches!(self.enh.state(), crate::enhance::Install::Missing | crate::enhance::Install::Failed(_)) { self.prefs.upscale = 1; }
         // режим yt-dlp: ядро ходит в YouTube только через yt-dlp, без ключа и квоты
         *be::YTDLP.lock().unwrap() = (self.prefs.yt_mode == "ytdlp").then(|| self.ytdlp_exe().unwrap_or_default());
@@ -862,7 +957,6 @@ impl SiloApp {
                     diag(&format!("yt-dlp запуск #{t}: первый аудиокадр {} мс", elapsed.as_millis()));
                     if t == self.token {
                         if let Some(id) = self.cur().map(|track| track.id.clone()) {
-                            self.yt_signin.remove(&id);
                             self.yt_retry.remove(&id);
                             self.yt_alt.remove(&id);
                         }
@@ -906,31 +1000,20 @@ impl SiloApp {
                         if let Some(p) = self.cache.orig(&crate::cache::key(&c.id)) { let _ = std::fs::remove_file(p); }
                         let n = *self.yt_retry.get(&c.id).unwrap_or(&0);
                         diag(&format!("yt-dlp не отдал звук ({}, попытка {}): {m}", c.id, n + 1));
-                        if crate::ytdlp::requires_youtube_signin(&m) { self.yt_signin.insert(c.id.clone()); }
-                        if n < 3 && crate::ytdlp::browser_session().is_some() && crate::ytdlp::browser_read_failed(&m) {
-                            diag(&format!("yt-dlp ({}): ошибка чтения браузера, одна попытка без браузерной сессии", c.id));
-                            self.pending_start = Some(TrackStart { id: c.id.clone(), position: 0.0, playing });
-                            self.yt_retry.insert(c.id.clone(), 3);
-                            self.yt_alt.insert(c.id.clone(), 3);
-                            self.yt_retry_at = Some((c.id.clone(), now + 0.3));
-                        } else if n < 2 && !self.yt_signin.contains(&c.id) {
-                            self.pending_start = Some(TrackStart { id: c.id.clone(), position: 0.0, playing });
-                            self.yt_retry.insert(c.id.clone(), n + 1);
-                            self.yt_alt.insert(c.id.clone(), n + 1);
-                            self.yt_retry_at = Some((c.id.clone(), now + if n == 0 { 0.3 } else { 1.5 * n as f64 }));
+                        if let Some(next) = crate::ytdlp::next_audio_attempt(n, crate::ytdlp::browser_session().is_some(), &m) {
+                            self.pending_start = Some(TrackStart { id: c.id.clone(), position: self.ps.pos, playing });
+                            self.yt_retry.insert(c.id.clone(), next);
+                            self.yt_alt.insert(c.id.clone(), next);
+                            self.yt_retry_at = Some((c.id.clone(), now + if next == 2 { 1.5 } else { 0.3 }));
                         } else {
                             self.yt_retry.remove(&c.id);
                             self.yt_alt.remove(&c.id);
-                            self.yt_failed = Some(t);
-                            if self.yt_signin.remove(&c.id) && crate::ytdlp::browser_session().is_none() {
-                                self.toast_act(self.t("ytDlpSignin"), ToastKind::Error,
-                                    Some((self.t("ytDlpBrowser").into(), Box::new(|app| app.open_settings_tab("yt")))));
-                            } else {
-                                self.toast(format!("{}: {m}", self.t("ytDlpFail")), ToastKind::Error);
-                            }
+                            self.force_embed.insert(c.id.clone());
+                            self.pending_start = Some(TrackStart { id: c.id.clone(), position: self.ps.pos, playing });
+                            self.cur_key.clear();
                         }
                     } else {
-                        self.err(format!("{}: {m}", cur.as_ref().map(|c| c.name.clone()).unwrap_or_default()));
+                        self.playback_failed(format!("{}: {m}", cur.as_ref().map(|c| c.name.clone()).unwrap_or_default()));
                     }
                 }
                 Event::Error(t, _) if Some(t) == self.preloaded.as_ref().map(|p| p.0) => {
@@ -946,7 +1029,6 @@ impl SiloApp {
             if self.cur_key.is_empty() || !self.cur().is_some_and(|c| c.id == id) {
                 self.yt_retry_at = None;
                 self.yt_retry.remove(&id);
-                self.yt_signin.remove(&id);
                 self.yt_alt.remove(&id);
             } else if now >= at {
                 self.yt_retry_at = None;
@@ -961,7 +1043,7 @@ impl SiloApp {
             Route::Engine => self.eng.state(),
             Route::Embed => match (&self.embed_pending, &self.embed) {
                 (Some((t, at)), _) => PState { playing: false, started: false, buffering: false, pos: *at, dur: t.duration as f64, token: self.token },
-                (None, Some(e)) => { let s = e.st.lock().unwrap(); PState { playing: s.playing, started: s.ready, buffering: false, pos: s.pos, dur: s.dur, token: self.token } }
+                (None, Some(e)) => { let s = e.st.lock().unwrap(); PState { playing: s.playing, started: s.ready, buffering: s.starting, pos: s.pos, dur: s.dur, token: self.token } }
                 _ => PState::default(),
             },
             Route::Waiting | Route::None if self.awaiting_playback() => {
@@ -982,10 +1064,20 @@ impl SiloApp {
         self.ps = st;
         if self.route == Route::Embed {
             let (ended, error) = self.embed.as_ref().map(|e| { let mut s = e.st.lock().unwrap(); let r = (s.ended, s.error.take()); s.ended = false; r }).unwrap_or((false, None));
-            if let Some(code) = error { self.err(format!("YouTube: видео нельзя воспроизвести во встроенном плеере ({code}), пропускаю")); self.ended(); }
+            if let Some(code) = error {
+                diag(&format!("WebView2: {code}"));
+                self.close_embed();
+                if self.prefs.yt_mode == "ytdlp" {
+                    if let Some(id) = self.cur().map(|t| t.id.clone()) {
+                        if self.force_embed.remove(&id) { self.yt_failed = Some(self.token); }
+                    }
+                }
+                let message = self.t("webPlaybackFailed");
+                self.playback_failed(message);
+            }
             else if ended { self.ended(); }
         }
-        // два следующих трека готовим заранее (скачивание, «Средний» апскейл)
+        // два следующих трека готовим заранее (скачивание, Apollo апскейл)
         self.prefetch_tick(now);
         // предзагрузка следующего (gapless и кроссфейд)
         if self.route == Route::Engine {
@@ -1029,6 +1121,16 @@ impl SiloApp {
                 if old.theme != self.prefs.theme { self.pal = Pal::get(&self.prefs.theme); self.pal.apply(&self.ctx); }
                 if old.autostart != self.prefs.autostart { crate::platform::set_autostart(self.prefs.autostart); }
                 if old.yt_mode != self.prefs.yt_mode || old.ytdlp_path != self.prefs.ytdlp_path { self.ytdlp_ok = None; }
+                if old.yt_mode != self.prefs.yt_mode {
+                    if let Some(id) = self.cur().filter(|track| track.source == "youtube").map(|track| track.id.clone()) {
+                        self.force_embed.remove(&id);
+                        self.yt_retry_at = None;
+                        self.yt_retry.remove(&id);
+                        self.yt_alt.remove(&id);
+                        self.pending_start = Some(TrackStart { id, position: self.ps.pos, playing: self.ps.playing || self.ps.buffering });
+                        self.cur_key.clear();
+                    }
+                }
                 self.apply_engine_prefs();
             }
         }
@@ -1036,7 +1138,9 @@ impl SiloApp {
         self.toasts.retain(|t| t.until > now);
         // видео: включено/выключено
         self.sync_video();
-        if self.ps.playing {
+        if self.route == Route::Embed && self.embed.is_some() {
+            crate::widgets::repaint(&self.ctx, 250);
+        } else if self.ps.playing {
             if self.game_view.hides_window() && self.route == Route::Engine {
                 // Buffering and automatic transitions already wake the UI from the audio thread.
                 // Keep the first prefetch prompt, then sample position at the SMTC cadence.
@@ -1143,20 +1247,15 @@ impl SiloApp {
                 self.eng.play(tok, src, tr.duration as f64, start, autoplay, speed);
                 self.route = Route::Engine;
             }
-            None if tr.source == "youtube" && self.prefs.yt_mode == "ytdlp" && !self.force_embed.contains(&tr.id) => {
-                self.eng.stop();
-                self.close_embed();
-                self.route = Route::None;
-                self.toast(self.t("ytDlpMissing"), ToastKind::Error);
-            }
             None if tr.source == "youtube" || tr.source == "soundcloud" => {
                 self.eng.stop();
+                if !autoplay { self.close_embed(); }
                 self.route = Route::Embed;
                 // восстановленная сессия на паузе: веб-плеер создаётся только по нажатию «играть» (меньше памяти при старте)
                 self.embed_pending = Some((tr.clone(), start));
                 if autoplay { self.open_pending_embed(true); }
             }
-            None => { self.err(format!("{}: нет звука", tr.name)); self.route = Route::None; }
+            None => { self.eng.stop(); self.close_embed(); self.playback_failed(format!("{}: нет звука", tr.name)); }
         }
         self.video = None;
         self.on_track_changed();
@@ -1202,7 +1301,7 @@ impl SiloApp {
         if let Some(e) = self.embed.as_mut() {
             if tr.source == "youtube" { e.load_youtube(tr.id.trim_start_matches("youtube:"), start, autoplay, vol); e.rate(speed); }
             else { e.load_soundcloud(&tr.url, vol); }
-        }
+        } else { self.playback_failed(self.t("webPlaybackFailed")); }
         self.embed_lyrics_for.clear();
     }
     pub fn ensure_embed(&mut self) {

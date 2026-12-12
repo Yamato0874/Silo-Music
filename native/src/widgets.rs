@@ -35,6 +35,27 @@ pub fn icon_btn(ui: &mut Ui, pal: &Pal, icon: &str, size: f32, active: bool, tip
 }
 
 /// Кнопка с текстом (и иконкой).
+// Centre the visible glyphs, not the font line box (which includes unused descent).
+pub fn ink_y(g: &egui::Galley) -> f32 {
+    if g.mesh_bounds.is_finite() { g.mesh_bounds.center().y } else { g.rect.center().y }
+}
+
+pub fn row_text(p: &egui::Painter, center: Pos2, align: Align2, text: impl ToString, font: FontId, color: Color32) -> Rect {
+    let g = p.layout_no_wrap(text.to_string(), font, color);
+    let mut pos = align.anchor_size(center, g.size()).min;
+    pos.y = center.y - ink_y(&g);
+    let rect = Rect::from_min_size(pos, g.size());
+    p.galley(pos, g, color);
+    rect
+}
+
+pub fn paired_label(ui: &mut Ui, icon_rect: Rect, icon: &str, tint: Color32, text: egui::RichText) {
+    let (pos, g, _) = egui::Label::new(text).wrap().layout_in_ui(ui);
+    let center = Pos2::new(icon_rect.center().x, pos.y + ink_y(&g));
+    paint_icon(ui.painter(), Rect::from_center_size(center, icon_rect.size()), icon, tint, false);
+    ui.painter().galley(pos, g, ui.visuals().text_color());
+}
+
 pub fn btn(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &str, active: bool) -> Response {
     btn_sized(ui, pal, v, icon, text, active, 34.0, true)
 }
@@ -54,7 +75,7 @@ pub fn btn_nav_count(ui: &mut Ui, pal: &Pal, icon: &str, text: &str, active: boo
     let count = count.to_string();
     let width = ui.painter().layout_no_wrap(count.clone(), FontId::proportional(12.0), pal.mut_).size().x;
     let r = btn_sized_reserved(ui, pal, V::Nav, Some(icon), text, active, 34.0, true, width + 18.0);
-    ui.painter().text(Pos2::new(r.rect.right() - 10.0, r.rect.center().y), Align2::RIGHT_CENTER, count, FontId::proportional(12.0), pal.mut_);
+    row_text(ui.painter(), Pos2::new(r.rect.right() - 10.0, r.rect.center().y), Align2::RIGHT_CENTER, count, FontId::proportional(12.0), pal.mut_);
     r
 }
 
@@ -100,13 +121,20 @@ fn btn_sized_reserved(ui: &mut Ui, pal: &Pal, v: V, icon: Option<&str>, text: &s
         }
         let mut x = rect.left() + if text.is_empty() { (h - isz) / 2.0 } else { pad };
         if v == V::Nav { x = if text.is_empty() { rect.center().x - isz / 2.0 } else { rect.left() + 12.0 }; }
+        // Match egui's device-pixel rounding before aligning the icon with the glyphs.
+        let text_y = galley.as_ref().map(|g| {
+            let pixels = ui.ctx().pixels_per_point();
+            let origin = ((rect.center().y - ink_y(g)) * pixels).round() / pixels;
+            (origin, origin + ink_y(g))
+        });
         if let Some(ic) = icon {
-            paint_icon(p, Rect::from_min_size(Pos2::new(x, rect.center().y - isz / 2.0), Vec2::splat(isz)), ic, if v == V::Nav && active { pal.acc } else { fg }, false);
+            let center = Pos2::new(x + isz / 2.0, text_y.map_or(rect.center().y, |(_, center)| center));
+            paint_icon(p, Rect::from_center_size(center, Vec2::splat(isz)), ic, fg, false);
             x += isz + gap;
         }
         if let Some(g) = galley {
             let painter = if v == V::Nav { p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new((rect.right() - 8.0 - reserve).max(rect.left()), rect.bottom()))) } else { p.clone() };
-            painter.galley_with_override_text_color(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, fg);
+            painter.galley_with_override_text_color(Pos2::new(x, text_y.map_or(rect.top(), |(origin, _)| origin)), g, fg);
         }
     }
     if hov { r = r.on_hover_cursor(egui::CursorIcon::PointingHand); }
@@ -258,14 +286,19 @@ pub fn field(ui: &mut Ui, pal: &Pal, text: &mut String, hint: &str, icon: Option
     let te_id = egui::Id::new(id);
     let focused = ui.memory(|m| m.has_focus(te_id));
     ui.painter().rect(rect, CornerRadius::same(10), pal.sunk(), Stroke::new(1.0, if focused { pal.acc } else { pal.line }), egui::StrokeKind::Inside);
-    let mut x0 = rect.left() + 12.0;
-    if let Some(ic) = icon {
-        paint_icon(ui.painter(), Rect::from_min_size(Pos2::new(x0, rect.center().y - 9.0), Vec2::splat(18.0)), ic, pal.mut_, false);
-        x0 += 26.0;
-    }
+    let x0 = rect.left() + if icon.is_some() { 38.0 } else { 12.0 };
     let inner = Rect::from_min_max(Pos2::new(x0, rect.top() + 4.0), Pos2::new(rect.right() - 10.0, rect.bottom() - 4.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    child.add(egui::TextEdit::singleline(text).id(te_id).hint_text(egui::RichText::new(hint).color(pal.mut_)).frame(egui::Frame::NONE).desired_width(inner.width()).vertical_align(egui::Align::Center))
+    let empty = text.is_empty();
+    let output = egui::TextEdit::singleline(text).id(te_id).hint_text(egui::RichText::new(hint).color(pal.mut_)).frame(egui::Frame::NONE).desired_width(inner.width()).vertical_align(egui::Align::Center).show(&mut child);
+    if let Some(ic) = icon {
+        let y = if empty {
+            let g = ui.painter().layout_no_wrap(hint.to_owned(), egui::TextStyle::Body.resolve(ui.style()), pal.mut_);
+            output.galley_pos.y + ink_y(&g)
+        } else { output.galley_pos.y + ink_y(&output.galley) };
+        paint_icon(ui.painter(), Rect::from_center_size(Pos2::new(rect.left() + 21.0, y), Vec2::splat(18.0)), ic, pal.mut_, false);
+    }
+    output.response.response
 }
 
 pub fn fmt_dur(s: f64) -> String {
@@ -398,7 +431,7 @@ pub fn label_trunc(ui: &mut Ui, text: &str, font: FontId, color: Color32, w: f32
     job.wrap = egui::text::TextWrapping::truncate_at_width(w);
     let g = ui.painter().layout_job(job);
     let (rect, r) = ui.allocate_exact_size(Vec2::new(w.min(g.size().x.max(1.0)), g.size().y), Sense::click());
-    ui.painter().galley(rect.min, g, color);
+    ui.painter().galley(Pos2::new(rect.left(), rect.center().y - ink_y(&g)), g, color);
     r
 }
 pub fn paint_trunc(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32, w: f32, anchor: Align2) -> Rect {
@@ -407,6 +440,7 @@ pub fn paint_trunc(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32,
     job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(10.0));
     let g = ui.painter().layout_job(job);
     let rect = anchor.anchor_size(pos, g.size());
-    ui.painter().galley(rect.min, g, color);
+    let y = if anchor.y() == egui::Align::Center { pos.y - ink_y(&g) } else { rect.top() };
+    ui.painter().galley(Pos2::new(rect.left(), y), g, color);
     rect
 }

@@ -59,14 +59,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Качество звука из настроек: low | normal | high. Наш декодер читает m4a (AAC), поэтому выбор идёт между m4a-потоками YouTube.
 static QUALITY: Mutex<String> = Mutex::new(String::new());
 pub fn set_quality(q: &str) { *QUALITY.lock().unwrap() = q.to_string(); }
-/// Формат для yt-dlp: низкое = 48 кбит/с (HE-AAC), среднее = 128 кбит/с, высокое = самый лучший m4a (256 кбит/с у Premium, иначе 128).
 fn audio_format() -> String {
-    let aac = match QUALITY.lock().unwrap().as_str() {
+    let preferred = match QUALITY.lock().unwrap().as_str() {
         "low" => "139[vcodec=none]/bestaudio[ext=m4a][abr<=64]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
-        "high" => "141[vcodec=none]/bestaudio[ext=m4a]/140[vcodec=none]/bestaudio[acodec^=mp4a]",
-        _ => "bestaudio[ext=m4a]/140[vcodec=none]/bestaudio[acodec^=mp4a]",
+        "high" => "141[vcodec=none]/bestaudio[ext=m4a][abr>=192]/bestaudio[ext=webm][acodec=opus][abr>=110]/251[vcodec=none]/bestaudio[ext=m4a]",
+        _ => "251[vcodec=none]/140[vcodec=none]/bestaudio[ext=m4a]",
     };
-    format!("{aac}/bestaudio[ext=webm][acodec=opus]")
+    format!("{preferred}/bestaudio[ext=webm][acodec=opus]")
 }
 
 /// Где лежит yt-dlp: путь из настроек, рядом с программой, затем PATH.
@@ -74,7 +73,7 @@ pub fn find(custom: &str) -> Option<PathBuf> {
     let c = custom.trim().trim_matches('"');
     if !c.is_empty() {
         let p = PathBuf::from(c);
-        return p.is_file().then_some(p);
+        if p.is_file() { return Some(p); }
     }
     if let Some(d) = std::env::current_exe().ok().and_then(|x| x.parent().map(|p| p.to_path_buf())) {
         for n in ["yt-dlp.exe", "yt-dlp/yt-dlp.exe"] { let p = d.join(n); if p.is_file() { return Some(p); } }
@@ -153,8 +152,28 @@ fn add_browser_arg(command: &mut Command, browser: Option<Browser>, local: &std:
     command.args(["--cookies-from-browser", &profile]);
 }
 
+// Attempt 3 uses the public stream even when the browser session was readable but rejected.
+pub fn next_audio_attempt(n: u8, connected: bool, error: &str) -> Option<u8> {
+    if n >= 3 { return None; }
+    let signin = requires_youtube_signin(error);
+    if connected && (signin || browser_read_failed(error) || n == 2) { return Some(3); }
+    if signin || n == 2 { None } else { Some(n + 1) }
+}
+
+#[test]
+fn sound_upgrade_retry_limits() {
+    let denied = "Sign in to confirm you're not a bot";
+    assert_eq!(next_audio_attempt(0, true, denied), Some(3));
+    assert_eq!(next_audio_attempt(3, true, denied), None);
+    assert_eq!(next_audio_attempt(0, false, denied), None);
+    assert_eq!(next_audio_attempt(2, true, "403"), Some(3));
+    assert_eq!(next_audio_attempt(0, true, "could not find firefox cookies database"), Some(3));
+}
+
 pub fn browser_read_failed(error: &str) -> bool {
-    error.contains("Failed to decrypt with DPAPI") || error.contains("Could not copy Chrome cookie database")
+    let msg = error.to_ascii_lowercase();
+    ["failed to decrypt", "cookie database", "cookies database", "could not find firefox profile", "failed to load cookies"]
+        .iter().any(|needle| msg.contains(needle))
 }
 
 /// Папка генератора PO-токенов (bgutil-ytdlp-pot-provider/server), её кладёт установщик рядом с программой.
@@ -314,12 +333,8 @@ pub fn audio_file_with_cancel(exe: &str, vid: &str, out: &std::path::Path, cance
         if status.success() { ok = true; break; }
         err = last_line(&stderr);
         crate::app::diag(&format!("подготовка {vid}, попытка {}: {err}", attempt + 1));
-        if requires_youtube_signin(&err) { break; }
-        if attempt < 3 && browser_session().is_some() && browser_read_failed(&err) {
-            crate::app::diag(&format!("подготовка {vid}: ошибка чтения браузера, одна попытка без браузерной сессии"));
-            attempt = 3;
-        } else if attempt >= 2 { break; }
-        else { attempt += 1; }
+        let Some(next) = next_audio_attempt(attempt as u8, browser_session().is_some(), &err) else { break };
+        attempt = u64::from(next);
     }
     if !ok || cancelled() {
         let _ = std::fs::remove_file(out);
@@ -387,12 +402,34 @@ pub fn json(exe: &str, args: &[String]) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&o.stdout).map_err(|e| format!("yt-dlp: непонятный ответ ({e})"))
 }
 
+#[derive(Clone, Copy)]
+pub enum SearchSource {
+    Music,
+    Videos,
+}
+
 /// Плоский поиск не извлекает медиа. При новом запросе останавливаем старый процесс.
-pub fn search(exe: &str, q: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<silo_core::model::Track>, String> {
+pub fn search(exe: &str, q: &str, n: u32, source: SearchSource, cancel: &AtomicBool) -> Result<Vec<silo_core::model::Track>, String> {
+    let target = match source {
+        SearchSource::Music => song_search_url(q),
+        SearchSource::Videos => format!("ytsearch{n}:{q}"),
+    };
+    flat_tracks(exe, &target, n, cancel)
+}
+
+pub fn radio_tracks(exe: &str, vid: &str) -> Result<Vec<silo_core::model::Track>, String> {
+    if vid.len() != 11 || !vid.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+        return Err("Некорректный идентификатор трека".into());
+    }
+    let url = format!("https://www.youtube.com/watch?v={vid}&list=RD{vid}");
+    flat_tracks(exe, &url, 45, &AtomicBool::new(false))
+}
+
+fn flat_tracks(exe: &str, target: &str, n: u32, cancel: &AtomicBool) -> Result<Vec<silo_core::model::Track>, String> {
     let (stdout, stderr, status) = capture_cancellable(
         cmd(exe)
             .args(["--no-warnings", "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0", "--flat-playlist", "-J"])
-            .args(["--playlist-end", &n.to_string(), &song_search_url(q)]),
+            .args(["--playlist-end", &n.to_string(), target]),
         cancel,
         Duration::from_secs(9),
         "Поиск отменён",
@@ -449,11 +486,32 @@ pub fn tracks_of(v: &serde_json::Value) -> Vec<silo_core::model::Track> {
     v["entries"].as_array().cloned().unwrap_or_default().iter().filter_map(|e| {
         let id = e["id"].as_str()?;
         if id.len() != 11 { return None; }
-        let ch = e["artist"].as_str()
-            .or_else(|| e["artists"].as_array().and_then(|artists| artists.first()).and_then(|artist| artist.as_str()))
-            .or_else(|| e["channel"].as_str()).or_else(|| e["uploader"].as_str()).unwrap_or("");
-        Some(yt_track(id, e["title"].as_str().unwrap_or(""), ch, e["duration"].as_f64().unwrap_or(0.0) as u32))
+        let title = e["title"].as_str()?.trim();
+        if title.is_empty() { return None; }
+        let credited = e["artist"].as_str().filter(|s| !s.trim().is_empty())
+            .or_else(|| e["artists"].as_array()?.iter().filter_map(|a| a.as_str()).find(|s| !s.trim().is_empty()));
+        let channel = e["channel"].as_str().filter(|s| !s.trim().is_empty()).or_else(|| e["uploader"].as_str()).unwrap_or("");
+        let mut track = yt_track(id, title, channel, e["duration"].as_f64().unwrap_or(0.0) as u32);
+        if let Some(artist) = credited { track.artist = artist.trim().into(); }
+        Some(track)
     }).collect()
+}
+
+pub fn video_artist<'a>(title: &'a str, channel: &'a str) -> &'a str {
+    let name = silo_core::echo::artist_name(channel);
+    if name != channel.trim() { return name; }
+    // У клипов на канале лейбла исполнитель обычно указан в начале заголовка.
+    for separator in [" - ", " — ", " – "] {
+        if let Some((artist, song)) = title.split_once(separator) {
+            let artist = artist.trim();
+            if !song.trim().is_empty() && artist.chars().any(char::is_alphanumeric)
+                && artist.split_whitespace().count() <= 7 && !artist.contains(['[', '(', '|', ':'])
+                && !song.trim().eq_ignore_ascii_case(name) {
+                return silo_core::echo::artist_name(artist);
+            }
+        }
+    }
+    name
 }
 
 /// Трек YouTube по id видео (обложка — миниатюра видео).
@@ -464,7 +522,7 @@ pub fn yt_track(id: &str, title: &str, channel: &str, dur: u32) -> silo_core::mo
     t.url = page.clone();
     t.license_url = page;
     t.name = title.to_string();
-    t.artist = channel.trim_end_matches(" - Topic").to_string();
+    t.artist = video_artist(title, channel).to_string();
     t.image = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
     t.duration = dur;
     t

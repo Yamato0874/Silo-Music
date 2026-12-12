@@ -77,6 +77,7 @@ impl Bwe {
         let win = (0..N).map(|i| (std::f64::consts::PI * (i as f64 + 0.5) / N as f64).sin() as f32).collect();
         Bwe { fs, fft: Fft::new(N), win, ch: [Ch::new(), Ch::new()], atten_db }
     }
+    pub fn set_punchy(&mut self, punchy: bool) { self.atten_db = if punchy { 6.0 } else { 12.0 }; }
     pub fn set_rate(&mut self, fs: f32) { if (fs - self.fs).abs() > 1.0 { self.fs = fs; self.reset(); } }
     pub fn reset(&mut self) { for c in self.ch.iter_mut() { c.reset(); } }
 
